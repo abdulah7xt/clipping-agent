@@ -144,9 +144,15 @@ def generate_synthetic_footage(
         src = sources[i % len(sources)]
         args += ["-f", "lavfi", "-i", f"{src}=size={width}x{height}:rate={fps}:duration={segment_seconds}"]
     args += ["-f", "lavfi", "-i", f"sine=frequency=330:sample_rate=44100:duration={count * segment_seconds}"]
-    concat_inputs = "".join(f"[{i}:v]" for i in range(count))
+    # Slowly cycle the hue of every segment so even the bar/color test
+    # patterns keep changing frame to frame (freeze detection stays clean).
+    segment_filters = [
+        f"[{i}:v]hue=h=t*24+{i * 37}:s=1,format=yuv420p[s{i}]" for i in range(count)
+    ]
+    concat_inputs = "".join(f"[s{i}]" for i in range(count))
+    filter_complex = ";".join(segment_filters) + f";{concat_inputs}concat=n={count}:v=1:a=0[v]"
     args += [
-        "-filter_complex", f"{concat_inputs}concat=n={count}:v=1:a=0,format=yuv420p[v]",
+        "-filter_complex", filter_complex,
         "-map", "[v]", "-map", f"{count}:a",
         "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
         "-c:a", "aac", "-b:a", "96k", "-shortest", "-movflags", "+faststart",

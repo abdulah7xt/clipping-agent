@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from datetime import date
 from pathlib import Path
 from typing import Any, Literal
 
@@ -44,10 +45,89 @@ class FootageAuthorization(_Base):
         return bool(self.confirmed and self.rights_holder.strip())
 
 
+class FootageUsageRules(_Base):
+    """Optional, machine-checkable rules for how authorized footage may be used."""
+
+    intended_use: str = "instagram-reels"
+    allowed_channels: list[str] = Field(default_factory=list)
+    prohibited_uses: list[str] = Field(default_factory=list)
+    allowed_extensions: list[str] = Field(default_factory=list)
+    min_width: int = Field(default=0, ge=0, le=8192)
+    min_height: int = Field(default=0, ge=0, le=8192)
+    min_source_seconds: float = Field(default=0.0, ge=0)
+    max_source_seconds: float | None = Field(default=None, gt=0)
+    rights_valid_until: str | None = None
+    attribution: str = ""
+
+    @field_validator("intended_use")
+    @classmethod
+    def _clean_intended_use(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("footage.usage_rules.intended_use must not be empty")
+        return cleaned
+
+    @field_validator("allowed_channels", "prohibited_uses")
+    @classmethod
+    def _clean_rule_list(cls, values: list[str]) -> list[str]:
+        cleaned: list[str] = []
+        seen: set[str] = set()
+        for raw in values:
+            item = raw.strip()
+            if not item:
+                continue
+            key = item.casefold()
+            if key not in seen:
+                seen.add(key)
+                cleaned.append(item)
+        return cleaned
+
+    @field_validator("allowed_extensions")
+    @classmethod
+    def _clean_extensions(cls, values: list[str]) -> list[str]:
+        cleaned: list[str] = []
+        seen: set[str] = set()
+        for raw in values:
+            item = raw.strip().lower()
+            if not item:
+                continue
+            if not item.startswith("."):
+                item = "." + item
+            if not re.fullmatch(r"\.[a-z0-9]{1,8}", item):
+                raise ValueError(f"invalid footage extension {raw!r}: use values like .mp4 or .mov")
+            if item not in seen:
+                seen.add(item)
+                cleaned.append(item)
+        return cleaned
+
+    @field_validator("rights_valid_until")
+    @classmethod
+    def _check_expiry(cls, value: str | None) -> str | None:
+        if value is None or not value.strip():
+            return None
+        cleaned = value.strip()
+        try:
+            return date.fromisoformat(cleaned).isoformat()
+        except ValueError as exc:
+            raise ValueError("footage.usage_rules.rights_valid_until must be a YYYY-MM-DD date") from exc
+
+    @field_validator("attribution")
+    @classmethod
+    def _clean_attribution(cls, value: str) -> str:
+        return value.strip()
+
+    @model_validator(mode="after")
+    def _check_source_window(self) -> "FootageUsageRules":
+        if self.max_source_seconds is not None and self.max_source_seconds < self.min_source_seconds:
+            raise ValueError("footage.usage_rules.max_source_seconds must be >= min_source_seconds")
+        return self
+
+
 class FootageSpec(_Base):
     allowed_dirs: list[str] = Field(default_factory=list)
     assets: list[str] = Field(default_factory=list)
     authorization: FootageAuthorization = Field(default_factory=FootageAuthorization)
+    usage_rules: FootageUsageRules = Field(default_factory=FootageUsageRules)
 
 
 class LogoSpec(_Base):
@@ -203,6 +283,7 @@ class CampaignBrief(_Base):
             "mentions": self.mentions,
             "logo_required": self.logo.required,
             "footage_authorized": self.footage.authorization.is_authorized(),
+            "footage_usage_rules": self.footage.usage_rules.model_dump(),
             "audience": self.audience.model_dump(),
             "aspect_ratio": self.aspect_ratio,
             "resolution": f"{width}x{height}",
@@ -288,6 +369,7 @@ def parse_brief_text(text: str) -> CampaignBrief:
     export: dict[str, Any] = {}
     duration: dict[str, Any] = {}
     logo: dict[str, Any] = {}
+    usage_rules: dict[str, Any] = {}
 
     phrases: list[str] = []
     allowed_dirs: list[str] = []
@@ -344,6 +426,31 @@ def parse_brief_text(text: str) -> CampaignBrief:
             audience["languages"] = _split_list(value)
         elif key == "tone" and value:
             caption["tone"] = value
+        elif key in {"intended use", "footage use", "usage"} and value:
+            usage_rules["intended_use"] = value
+        elif key in {"allowed channels", "allowed channel"} and value:
+            usage_rules["allowed_channels"] = _split_list(value)
+        elif key in {"prohibited uses", "prohibited use"} and value:
+            usage_rules["prohibited_uses"] = _split_list(value)
+        elif key in {"allowed extensions", "allowed file types", "footage file types"} and value:
+            usage_rules["allowed_extensions"] = _split_list(value)
+        elif key in {"minimum footage resolution", "min footage resolution", "minimum source resolution"} and value:
+            numbers = re.findall(r"\d+", value)
+            if len(numbers) >= 2:
+                usage_rules["min_width"] = int(numbers[0])
+                usage_rules["min_height"] = int(numbers[1])
+        elif key in {"minimum source duration", "min source duration"} and value:
+            numbers = re.findall(r"\d+(?:\.\d+)?", value)
+            if numbers:
+                usage_rules["min_source_seconds"] = float(numbers[0])
+        elif key in {"maximum source duration", "max source duration"} and value:
+            numbers = re.findall(r"\d+(?:\.\d+)?", value)
+            if numbers:
+                usage_rules["max_source_seconds"] = float(numbers[0])
+        elif key in {"rights valid until", "rights expiry", "license expiry", "licence expiry"} and value:
+            usage_rules["rights_valid_until"] = value
+        elif key in {"credit", "footage credit", "attribution"} and value:
+            usage_rules["attribution"] = value
 
     if not data.get("title"):
         if data.get("campaign_id"):
@@ -371,6 +478,8 @@ def parse_brief_text(text: str) -> CampaignBrief:
 
     if allowed_dirs:
         footage["allowed_dirs"] = allowed_dirs
+    if usage_rules:
+        footage["usage_rules"] = usage_rules
     if authorization:
         footage["authorization"] = authorization
     if footage:

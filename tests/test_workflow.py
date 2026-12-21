@@ -12,12 +12,16 @@ from clipagent.workflow import (
     STATUS_EXPORTED,
     STATUS_PUBLISH_FAILED,
     STATUS_PUBLISHED,
+    STATUS_REJECTED,
     STATUS_VALIDATED,
     WorkflowError,
     approve_clips,
+    edit_clip_caption,
     export_clips,
     load_state,
     publish_campaign,
+    reject_clips,
+    restore_clips,
     sync_state_with_report,
 )
 
@@ -361,3 +365,85 @@ def test_sync_state_preserves_approval_when_valid_and_published_is_sticky(single
     assert sticky["clips"]["clip-01"]["status"] == STATUS_PUBLISHED
     assert sticky["clips"]["clip-01"]["publish"] == {"media_id": "media-9"}
     assert sticky["clips"]["clip-01"]["validation"]["valid"] is False
+
+def test_reject_blocks_approval_and_export_until_restored(single_rendered_campaign) -> None:
+    settings, brief, brief_path, out_dir = _ids(single_rendered_campaign)
+    result = reject_clips(
+        settings, brief, brief_path, ["clip-01"], reason="Off-brand hook", rejected_by="reviewer"
+    )
+    assert result["rejected"] == ["clip-01"]
+    entry = load_state(out_dir)["clips"]["clip-01"]
+    assert entry["status"] == STATUS_REJECTED
+    assert entry["rejection"]["by"] == "reviewer"
+    assert entry["rejection"]["reason"] == "Off-brand hook"
+    assert entry["approval"] is None
+
+    with pytest.raises(WorkflowError, match="rejected"):
+        approve_clips(settings, brief, brief_path, ["clip-01"])
+    with pytest.raises(WorkflowError, match="No approved clips"):
+        export_clips(settings, brief, out_dir, load_state(out_dir))
+
+    again = reject_clips(settings, brief, brief_path, None, reason="duplicate")
+    assert again["rejected"] == [] and again["already_rejected"] == ["clip-01"]
+
+    restored = restore_clips(settings, brief, brief_path, ["clip-01"])
+    assert restored["restored"] == ["clip-01"]
+    assert restored["statuses"]["clip-01"] == STATUS_VALIDATED
+    entry = load_state(out_dir)["clips"]["clip-01"]
+    assert entry["status"] == STATUS_VALIDATED and entry["rejection"] is None
+
+    # Restoration must not silently restore an obsolete approval.
+    assert approve_clips(settings, brief, brief_path, ["clip-01"])["approved"] == ["clip-01"]
+
+
+def test_rejecting_an_exported_clip_invalidates_the_export_package(single_rendered_campaign) -> None:
+    settings, brief, brief_path, out_dir = _ids(single_rendered_campaign)
+    approve_clips(settings, brief, brief_path, None)
+    exported = export_clips(settings, brief, out_dir, load_state(out_dir))
+    assert Path(exported["zip_path"]).is_file()
+
+    result = reject_clips(settings, brief, brief_path, ["clip-01"], reason="Needs rework")
+    assert result["invalidated_export"] is True
+    assert not Path(exported["zip_path"]).exists()
+    assert not (out_dir / "export").exists()
+    entry = load_state(out_dir)["clips"]["clip-01"]
+    assert entry["status"] == STATUS_REJECTED
+    assert entry["approval"] is None and entry["export"] is None
+
+
+def test_caption_edit_rerenders_revalidates_and_clears_approval(single_rendered_campaign) -> None:
+    settings, brief, brief_path, out_dir = _ids(single_rendered_campaign)
+    approve_clips(settings, brief, brief_path, None)
+    before = json.loads((out_dir / "clips" / "clip-01" / "clip.json").read_text(encoding="utf-8"))
+
+    result = edit_clip_caption(
+        settings, brief, brief_path, "clip-01", "Our new spring drop is here.", edited_by="editor"
+    )
+    assert result["clip_id"] == "clip-01"
+    assert result["valid"] is True
+    assert result["status"] == STATUS_VALIDATED
+    assert "Built for creators" in result["caption"]["body"]
+    assert "#TestTag" in result["caption"]["text"] and "@test_brand" in result["caption"]["text"]
+
+    meta = json.loads((out_dir / "clips" / "clip-01" / "clip.json").read_text(encoding="utf-8"))
+    assert meta["caption"]["text"] == result["caption"]["text"]
+    assert meta["edited"]["by"] == "editor" and meta["edited"]["rerendered"] is True
+    assert meta["caption_history"][-1]["text"] == before["caption"]["text"]
+    assert (out_dir / "clips" / "clip-01" / "caption.txt").read_text(encoding="utf-8").strip() == result["caption"]["text"]
+
+    entry = load_state(out_dir)["clips"]["clip-01"]
+    assert entry["status"] == STATUS_VALIDATED
+    assert entry["approval"] is None
+
+
+def test_exact_caption_edit_keeps_text_and_reports_missing_elements(single_rendered_campaign) -> None:
+    settings, brief, brief_path, _out_dir = _ids(single_rendered_campaign)
+    result = edit_clip_caption(
+        settings, brief, brief_path, "clip-01", "Totally custom text.", exact=True
+    )
+    assert result["caption"]["text"] == "Totally custom text."
+    failure_ids = {chk["id"] for chk in result["failures"]}
+    assert "caption.mandatory_phrases" in failure_ids
+    assert "caption.required_hashtags" in failure_ids
+    assert result["valid"] is False
+    assert result["status"] == STATUS_DRAFT

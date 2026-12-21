@@ -3,12 +3,15 @@
 A safe, campaign-driven short-form video clipping agent for Instagram Reels.
 
 It reads a YAML/JSON **campaign brief**, uses **only locally supplied, explicitly
-authorized footage**, selects and renders clips with FFmpeg, generates captions
-(local LLM with a deterministic fallback), burns in captions and overlays the
-campaign logo, **validates every campaign rule before a clip can be approved**,
-and then either builds a ready-to-post **draft export package** (default) or —
-only when explicitly enabled, configured and verified — publishes approved clips
-through the official Instagram Graph API.
+authorized footage**, checks that footage and campaign use against the brief's
+**usage rules**, selects the strongest windows using FFmpeg quality analysis,
+renders clips with FFmpeg, generates captions (local LLM with a deterministic
+fallback and quality scoring), burns in captions and overlays the campaign logo,
+**validates every campaign rule before a clip can be approved**, lets you
+**review, edit, approve or reject each clip**, and then either builds a
+ready-to-post **draft export package** (default) or — only when explicitly
+enabled, configured and verified — publishes approved clips through the official
+Instagram Graph API.
 
 Nothing is ever published automatically. With publishing disabled (the default)
 `publish` simply produces the draft export.
@@ -21,8 +24,17 @@ Nothing is ever published automatically. With publishing disabled (the default)
   `footage.allowed_dirs`, and `footage.authorization.confirmed` must be `true`.
   Every ingested asset is recorded with its SHA-256; validation fails if the
   source file later changes, disappears, or sits outside the allowed folders.
-- **Explicit per-clip approval.** `run` never approves anything. `approve` only
-  accepts clips that passed validation, and approval is recorded per clip.
+- **Machine-checkable usage rules, not legal verification.** `footage.usage_rules`
+  records what you say the footage may be used for (channels, prohibited uses,
+  extension/resolution/duration limits, rights expiry, required credit).
+  Ingest, selection and validation check them automatically, but they are only
+  as correct as the values you supply: the agent never verifies licensing
+  legally or infers rights from a file existing.
+- **Explicit per-clip approval, rejection and review.** `run` never approves
+  anything. `approve` only accepts clips that passed validation, approval is
+  recorded per clip, and a rejected clip is excluded from approval, export and
+  publishing until it is explicitly restored. Editing a caption re-renders the
+  clip, re-validates it and clears its approval.
 - **Draft/export by default.** `PUBLISH_ENABLED=false` (default) plus missing
   credentials or a non-HTTPS media host means `publish` falls back to the export
   package. Nothing in that package has been posted.
@@ -77,8 +89,12 @@ Copy-Item .env.example .env
 # 4. Select, caption, render and validate clips (never publishes)
 .\.venv\Scripts\python.exe -m clipagent run campaigns\example.yaml
 
-# 5. Review the report and rendered clips, then approve explicitly
-.\.venv\Scripts\python.exe -m clipagent status campaigns\example.yaml
+# 5. Review every clip + caption, edit captions, approve or reject each one
+.\.venv\Scripts\python.exe -m clipagent review campaigns\example.yaml
+#    (also writes out\demo-launch\review.html - open it in a browser)
+.\.venv\Scripts\python.exe -m clipagent caption campaigns\example.yaml --clip clip-01 --text "New caption text"
+.\.venv\Scripts\python.exe -m clipagent reject campaigns\example.yaml --clip clip-02 --reason "Weak hook"
+.\.venv\Scripts\python.exe -m clipagent restore campaigns\example.yaml --clip clip-02
 .\.venv\Scripts\python.exe -m clipagent approve campaigns\example.yaml --clip clip-01 --by "Your Name"
 #    or approve every validated clip: --all
 
@@ -88,6 +104,24 @@ Copy-Item .env.example .env
 # 7. Publish path. With default config this falls back to the export package.
 .\.venv\Scripts\python.exe -m clipagent publish campaigns\example.yaml
 ```
+
+### Starting a campaign from scratch (beginner flow)
+
+```powershell
+# Create campaigns\my-campaign\ with copied footage, logo and a valid brief.yaml
+.\.venv\Scripts\python.exe -m clipagent new my-campaign --title "My Campaign" --footage C:\videos\shoot.mp4 --logo C:\brand\logo.png --phrase "Built for creators" --hashtag "#MyLaunch" --mention "@my_brand"
+
+# Or answer a few prompts instead of flags (omit --title):
+.\.venv\Scripts\python.exe -m clipagent new my-campaign
+
+# Then the normal loop:
+.\.venv\Scripts\python.exe -m clipagent run campaigns\my-campaign\brief.yaml
+.\.venv\Scripts\python.exe -m clipagent review campaigns\my-campaign\brief.yaml
+```
+
+`new` copies footage into `footage/`, the logo into `assets/`, and writes a
+commented `brief.yaml` that it validates before saving. Everything it produces
+is a normal campaign you can edit by hand.
 
 ### FFmpeg on Windows without a system install
 
@@ -108,14 +142,19 @@ All commands are `python -m clipagent <command>`.
 
 | Command | Purpose |
 | --- | --- |
-| `doctor` | Print resolved config (secrets hidden), FFmpeg versions, caption backends and publishing readiness with a checklist of missing prerequisites. |
-| `brief show <brief> [--json]` | Parse and validate a brief; show mandatory phrases, hashtags, mentions, logo, footage authorization, audience, resolution. |
+| `doctor` | Print resolved config (secrets hidden), FFmpeg versions, caption backends, subtitle limitations and publishing readiness with a checklist of missing prerequisites. |
+| `new <folder> [flags]` | Beginner intake: copy footage/logo into a new campaign folder and write a validated `brief.yaml`. Prompts interactively when `--title` is omitted. |
+| `brief show <brief> [--json]` | Parse and validate a brief; show mandatory phrases, hashtags, mentions, logo, footage authorization/usage rules, audience, resolution. |
 | `make-demo-footage <brief> [--seconds 36] [--force]` | Generate synthetic testsrc footage into the brief's footage folder and a demo logo. |
-| `ingest <brief>` | Authorize and register footage; writes `ingest_manifest.json`; rejects unauthorized/outside files. |
-| `run <brief> [--clips N] [--no-llm] [--json]` | Full pipeline: ingest → probe → scene-select windows → render (crop to target ratio, subtitles, logo) → caption → write `clip.json` → validate → write reports/state. Exit 0 only if validation passes. `--no-llm` forces templates. |
-| `validate <brief> [--json]` | Re-run all checks against the existing renders and update `state.json` (an approved clip that now fails is downgraded to `draft`). Exit 1 if invalid. |
-| `status <brief> [--json]` | Show per-clip workflow status, approvals and export info. |
-| `approve <brief> (--clip ID ... \| --all) [--by NAME]` | Explicitly approve validated clips. Refuses invalid clips and prints the failing checks with fixes. |
+| `ingest <brief>` | Authorize and register footage; writes `ingest_manifest.json`; rejects unauthorized/outside files or files violating usage rules. |
+| `run <brief> [--clips N] [--no-llm] [--json]` | Full pipeline: ingest → probe/usage check → quality-aware scene selection → render (crop to target ratio, subtitles, logo) → caption → write `clip.json` → validate → write reports/state/review page. Exit 0 only if validation passes. `--no-llm` forces templates. |
+| `validate <brief> [--json]` | Re-run all checks against the existing renders and update `state.json` (an approved clip that now fails is downgraded to `draft`; rejections are preserved). Exit 1 if invalid. |
+| `status <brief> [--json]` | Show per-clip workflow status, approvals, rejections, caption edits and export info. |
+| `review <brief> [--json]` | Print each clip's caption, subtitle provenance, failures/warnings and next commands; refreshes `review.html`. |
+| `caption <brief> --clip ID (--text T \| --file F) [--exact] [--by NAME]` | Correct a caption: by default missing required phrases/mentions/hashtags are re-applied; `--exact` keeps your text verbatim. Re-renders the clip, re-validates and clears approval. |
+| `reject <brief> (--clip ID ... \| --all) [--reason R] [--by NAME]` | Reject clips; they are excluded from approval/export/publish until restored. Stale draft exports are removed. |
+| `restore <brief> (--clip ID ... \| --all)` | Undo rejection; the clip returns to `validated`/`draft` and must be re-approved. |
+| `approve <brief> (--clip ID ... \| --all) [--by NAME]` | Explicitly approve validated clips. Refuses invalid or rejected clips and prints the failing checks with fixes. |
 | `export <brief> [--clip ID ...]` | Build `out/<campaign>/export/` and `out/<campaign>/<campaign>-export.zip` from approved clips. |
 | `publish <brief> [--clip ID ...] [--dry-run]` | Publish approved clips via the Instagram Graph API when fully configured; otherwise (or with `--dry-run`) export instead. |
 | `ig-selftest` | Verify `IG_ACCESS_TOKEN` belongs to `IG_EXPECTED_USERNAME` and `IG_USER_ID` via `GET /me`. Never posts. |
@@ -151,6 +190,17 @@ footage:
     confirmed: true                 # required gate; false/omitted => nothing ingested
     rights_holder: "..."
     note: "..."
+  usage_rules:                      # machine-checked; NOT a legal verification
+    intended_use: instagram-reels   # checked against prohibited_uses
+    allowed_channels: [instagram]   # a campaign that targets Instagram fails if this omits instagram
+    prohibited_uses: [resale]       # matched case-insensitively against intended_use
+    allowed_extensions: [.mp4, .mov]
+    min_width: 1080                 # source footage minimums (probe-based)
+    min_height: 1920
+    min_source_seconds: 10
+    max_source_seconds: 600
+    rights_valid_until: "2027-12-31"  # YYYY-MM-DD; expired rights block the campaign
+    attribution: "Footage: Studio Nine"  # must appear verbatim in every caption
 
 audience:
   geographies: ["US", "CA"]
@@ -175,18 +225,27 @@ caption:
 
 ### Using your own authorized footage
 
-1. Create `campaigns/<name>/brief.yaml` and put **only authorized** videos under
-   a folder listed in `footage.allowed_dirs` (e.g. `campaigns/<name>/footage/`).
+1. Create `campaigns/<name>/brief.yaml` (or run
+   `python -m clipagent new <name> --title ... --footage ...`) and put **only
+   authorized** videos under a folder listed in `footage.allowed_dirs`
+   (e.g. `campaigns/<name>/footage/`).
 2. Set `footage.authorization.confirmed: true` and record the rights holder.
-3. Optionally place a logo at the `logo.asset` path.
-4. Optionally provide `<video-name>.srt` sidecars next to source videos; cues
+3. Fill in `footage.usage_rules` with the terms you actually have (channels,
+   prohibited uses, rights expiry, required credit, source minimums). Ingest
+   rejects files that violate them and validation re-checks every clip.
+4. Optionally place a logo at the `logo.asset` path.
+5. Optionally provide `<video-name>.srt` sidecars next to source videos; cues
    falling inside a selected window are shifted and burned in. Without an SRT,
    cues are generated from the caption body text across the clip duration.
-5. Run `doctor`, `brief show`, `run`, review the report and exported package.
+   Neither is a speech transcript (see limitations).
+6. Run `doctor`, `brief show`, `run`, then `review` and approve/reject clips.
 
 ### Captions
 
-`run` tries backends in order:
+`run` asks one backend for several numbered caption candidates, scores each one
+with a deterministic heuristic (grounding in the brief, mandatory phrase,
+attribution, length, clichés, placeholders, invented numbers, repetition,
+similarity to earlier clips) and keeps the best. Backends are tried in order:
 
 1. **Gateway** — `LLM_BASE_URL` (default `http://127.0.0.1:4000/v1`, model
    `free-chat`); sends `LLM_API_KEY` if set.
@@ -196,10 +255,13 @@ caption:
    `{title} — {phrase}`.
 
 After any backend, the agent post-processes the caption: strips model-invented
-hashtags/mentions, enforces mandatory phrases, appends brief hashtags and
-mentions, trims to `min(caption.max_length, 2200)`, caps hashtags at 30, and
-records warnings in `clip.json` (and `validation_report.json`). Fallback
-reasons such as `gateway: unavailable` are stored in `caption.warnings`.
+hashtags/mentions, enforces mandatory phrases and footage attribution, appends
+brief hashtags and mentions, trims to `min(caption.max_length, 2200)`, caps
+hashtags at 30, and records warnings in `clip.json`. A candidate with a severe
+issue (placeholder text, a duplicate sentence, or a duplicate of an earlier
+clip's caption) is discarded in favour of the template. `caption.quality` in
+`clip.json` records the method (`heuristic-v1`), per-candidate scores, the
+selected option and the final score, so the choice is explainable.
 
 ---
 
@@ -233,6 +295,8 @@ Secrets are never printed by `doctor` or included in state/reports/logs.
 
 ```
 draft -> validated -> approved -> exported -> published
+  |          |            |          |
+  +----------+------------+----------+-> rejected -> (restore) validated/draft
                           \-> publish_failed (approval kept; retry allowed)
 ```
 
@@ -240,9 +304,17 @@ draft -> validated -> approved -> exported -> published
   previously rendered `clips/` and `export/` before rendering fresh clips.
   Published history is sticky.
 - `validate` preserves approvals only when clips still pass; a failing clip is
-  reset to `draft` and must be fixed, re-run and re-approved.
-- `approve` refuses clips that are not `validated` and prints each failing check
-  with its fix.
+  reset to `draft` and must be fixed, re-run and re-approved. A rejected clip
+  stays rejected until you restore it (re-validation alone does not undo a
+  human decision).
+- `approve` refuses clips that are not `validated` (including rejected ones) and
+  prints each failing check with its fix.
+- `reject` clears the approval, excludes the clip from approval/export/publish
+  and removes a stale draft export package. Published clips cannot be rejected.
+- `restore` returns a rejected clip to `validated`/`draft`; approval must be
+  given again explicitly.
+- `caption` (edit) re-renders the clip with the new caption/subtitles,
+  re-validates it, clears approval and invalidates a stale export.
 - `export` and `publish` only accept `approved` / `exported` (and
   `publish_failed` for publish retries).
 - `publish` with no credentials, `PUBLISH_ENABLED=false`, missing HTTPS URL or
@@ -261,16 +333,28 @@ reports):
   resolution), `media.duration` (within brief `duration.min`/`max`),
   `media.codec` (H.264/yuv420p), `media.fps` (within 0.5 of `export.fps`),
   `media.audio_track`, `media.file_size`.
+- **Video/audio quality** (independent FFmpeg analysis, cached per file):
+  `media.black_frames` (mostly black => fail, noticeable black => warn),
+  `media.frozen` (long freezes => fail/warn), `media.sharpness` (soft => warn,
+  very blurred => fail), `media.audio_level` (effectively silent audio =>
+  warn), `media.quality` (analysis itself failed => warn, never silently
+  treated as a pass).
 - **Provenance:** `provenance.authorization` (brief authorization confirmed),
   `provenance.source_file` (inside `allowed_dirs` and SHA-256 matches ingest
-  record), `provenance.window` (valid, non-zero source window).
+  record), `provenance.window` (valid, non-zero source window),
+  `provenance.usage_rules` (per-file rules against the recorded source;
+  `not_checked` rules are reported as warnings with the reason).
 - **Branding/subtitles:** `branding.logo`, `subtitles.burned` (based on render
-  metadata recorded in `clip.json`).
+  metadata recorded in `clip.json`), `subtitles.provenance` (always states
+  that cues are sidecar/caption-derived and that no speech-to-text exists).
 - **Caption:** `caption.present`, `caption.length`, `caption.hashtag_count`
   (max 30), `caption.mandatory_phrases`, `caption.required_hashtags`,
-  `caption.required_mentions`.
+  `caption.required_mentions`, `caption.footage_attribution` (when the brief
+  requires a credit).
 - **Campaign-level:** `campaign.clips` (all expected clips present and valid),
-  `campaign.ingest_manifest`.
+  `campaign.ingest_manifest`, `campaign.required_assets` (logo/footage files
+  referenced by the brief exist), `campaign.footage_usage` (campaign-level
+  usage rules: channel, prohibited use, rights expiry).
 
 Reports are written to `out/<campaign_id>/validation_report.json` and
 `validation_report.md`.
@@ -281,14 +365,15 @@ Reports are written to `out/<campaign_id>/validation_report.json` and
 
 ```
 out/<campaign_id>/
-  ingest_manifest.json       authorized footage + hashes
-  selection.json             chosen source windows + scores
+  ingest_manifest.json       authorized footage + hashes + usage-rule checks
+  selection.json             chosen source windows, scores, reasons, source quality
+  review.html                beginner review page: clips, captions, status, checks, commands
   clips/clip-01/
     clip.mp4                 final rendered clip
     captions.ass             subtitle file used for burn-in
     caption.txt              caption including hashtags/mentions
-    clip.json                source, render, media, caption, validation metadata
-  state.json                 per-clip workflow status, approvals, exports, publish ids
+    clip.json                source, selection, render, media, caption, validation metadata
+  state.json                 per-clip workflow status, approvals, rejections, edits, exports, publish ids
   validation_report.json/.md
   export/                    draft package from approved clips
     README.txt               manual posting checklist
@@ -397,12 +482,15 @@ cd C:\Users\HP\clipping-agent
 .\.venv\Scripts\python.exe -m pytest
 ```
 
-The suite (110 tests) covers config, logging/redaction, brief parsing, media
-probing/synthetic generation, footage authorization, scene selection,
-subtitles, rendering, caption backends/fallbacks/requirement enforcement,
-validation rules and reports, Instagram API behavior with a fake HTTP session
-(token handling, polling, errors, scrubbing), workflow gating/state/export/
-duplicate guard, and CLI end-to-end runs. Tests generate synthetic footage
+The suite (140 tests) covers config, logging/redaction, brief parsing (including
+usage rules), media probing/synthetic generation, FFmpeg quality analysis,
+footage authorization and usage-rule rejection, scene selection with quality
+weighting, subtitles and provenance, rendering, caption backends/fallbacks/
+requirement enforcement/multi-candidate scoring/manual captions, validation
+rules and reports, Instagram API behavior with a fake HTTP session (token
+handling, polling, errors, scrubbing), workflow gating/state/export/duplicate
+guard/rejection/restoration/caption editing, review-page generation, campaign
+onboarding (`new`), and CLI end-to-end runs. Tests generate synthetic footage
 locally and use temporary output directories; they never call real APIs.
 
 ---
@@ -411,18 +499,29 @@ locally and use temporary output directories; they never call real APIs.
 
 - **Verification depth:** logo and subtitle checks rely on the renderer's
   metadata plus ffprobe output of the encoded file, not visual/OCR inspection.
-  Review clips (or inspect exported `clip.mp4`) before approving.
-- **No speech-to-text:** subtitles come from an optional author-supplied
+  Review clips (or open `review.html`) before approving.
+- **No speech-to-text:** no speech-recognition model is installed, so the agent
+  cannot transcribe audio. Subtitles come from an optional author-supplied
   `<footage>.srt` sidecar (shifted to each clip window) or from caption body
-  text spread across the clip duration. Audio is not transcribed.
-- **Small local models:** `qwen2.5:0.5b` can produce generic copy; the agent
-  constrains structure (no model-generated hashtags/mentions) but human review
-  of caption wording before approval is recommended.
+  text spread across the clip duration, and every clip records
+  `verified_against_speech: false` with an explanation. Dialogue is never
+  invented. Installing a local STT engine is intentionally out of scope.
+- **Usage rules are declarations, not legal advice:** the agent checks the
+  values you put in `footage.usage_rules`; it cannot confirm you actually hold
+  those rights. Rules needing media metadata are marked `not_checked` when it is
+  unavailable instead of being treated as passed.
+- **Small local models:** `qwen2.5:0.5b` can produce generic copy. Candidate
+  scoring, dedup and required-element enforcement reduce the damage, but human
+  review of caption wording before approval is recommended.
+- **Quality heuristics are conservative thresholds:** black/freeze/blur/volume
+  detection catches obvious problems; it does not judge composition, faces or
+  content suitability.
 - **Fixed resolution:** the brief's resolution (or `export.width/height`) is
   authoritative; clips are rendered at that exact size and validation enforces
   it. There is no CLI preview-resolution override.
 - **Rerun semantics:** approval is per clip and per run; re-running the pipeline
-  resets approvals and requires re-approval.
+  resets approvals and requires re-approval (rejections are re-created only by
+  rejecting again).
 - **Publishing untested against live Instagram:** the publisher was verified
   with mocked HTTP responses and against the API behavior expected from the
   Graph API; live end-to-end publishing requires your own token, account and

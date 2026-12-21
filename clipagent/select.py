@@ -9,6 +9,7 @@ from pathlib import Path
 from .brief import CampaignBrief
 from .config import Settings
 from .media import MediaError, MediaInfo, run_command
+from .quality import QualityReport
 
 
 class SelectionError(RuntimeError):
@@ -22,6 +23,7 @@ class ClipWindow:
     end: float
     score: float
     reason: str
+    quality: dict | None = None
 
     @property
     def duration(self) -> float:
@@ -57,8 +59,19 @@ def detect_scene_cuts(settings: Settings, media_path: str | Path, threshold: flo
     return [c for c in cuts if c > 0.0]
 
 
-def select_clips(info: MediaInfo, brief: CampaignBrief, scene_cuts: list[float]) -> SelectionResult:
-    """Pick up to clip_count non-overlapping windows inside the duration rules."""
+def select_clips(
+    info: MediaInfo,
+    brief: CampaignBrief,
+    scene_cuts: list[float],
+    quality: QualityReport | None = None,
+) -> SelectionResult:
+    """Pick up to clip_count non-overlapping windows inside the duration rules.
+
+    When a ``QualityReport`` is supplied (from :mod:`clipagent.quality`), each
+    candidate window is also scored for motion, darkness, freezes, sharpness
+    and audio level.  Strong-looking windows win ties over weak/black/silent
+    ones, and the reason string explains why a window was chosen.
+    """
     min_s = brief.duration.min_seconds
     max_s = brief.duration.max_seconds
     want = brief.selection.clip_count
@@ -88,7 +101,7 @@ def select_clips(info: MediaInfo, brief: CampaignBrief, scene_cuts: list[float])
         for i in range(1, 8):
             starts.add(round(span * i / 8, 3))
 
-    def score_window(start: float) -> tuple[float, str]:
+    def score_window(start: float) -> tuple[float, str, dict | None]:
         end = start + target
         inner = [c for c in cuts if start + 0.3 < c < end - 0.3]
         on_cut = any(abs(c - start) <= 0.15 for c in cuts)
@@ -101,36 +114,56 @@ def select_clips(info: MediaInfo, brief: CampaignBrief, scene_cuts: list[float])
             parts.append("starts on a scene cut")
         if start <= 0.05:
             parts.append("includes the opening")
-        return score, "; ".join(parts)
+        window_quality: dict | None = None
+        if quality is not None and not quality.error:
+            wq = quality.window(start, end)
+            window_quality = wq.to_dict()
+            score += 4.0 * wq.score
+            parts.append(f"quality {wq.score:.2f}")
+            if wq.notes:
+                parts.append("; ".join(wq.notes))
+        return score, "; ".join(parts), window_quality
 
     ranked = []
     for start in sorted(starts):
-        score, reason = score_window(start)
-        ranked.append((score, start, reason))
+        score, reason, window_quality = score_window(start)
+        ranked.append((score, start, reason, window_quality))
     ranked.sort(key=lambda item: (-item[0], item[1]))
 
-    chosen: list[tuple[float, float, float, str]] = []
+    chosen: list[tuple[float, float, float, str, dict | None]] = []
     gap = max(0.0, brief.selection.min_gap_seconds)
-    for score, start, reason in ranked:
+    for score, start, reason, window_quality in ranked:
         end = round(start + target, 3)
         conflict = False
-        for c_start, c_end, _, _ in chosen:
+        for c_start, c_end, _, _, _ in chosen:
             non_conflict = (end + gap <= c_start + 1e-6) or (start >= c_end + gap - 1e-6)
             if not non_conflict:
                 conflict = True
                 break
         if conflict:
             continue
-        chosen.append((start, end, score, reason))
+        chosen.append((start, end, score, reason, window_quality))
         if len(chosen) >= want:
             break
 
     if not chosen and target > 0:
-        chosen.append((0.0, target, 0.0, "fallback: full target window from the start"))
+        fallback_quality = None
+        if quality is not None and not quality.error:
+            fallback_quality = quality.window(0.0, target).to_dict()
+        chosen.append((0.0, target, 0.0, "fallback: full target window from the start", fallback_quality))
 
     chosen.sort(key=lambda item: item[0])
-    for idx, (start, end, score, reason) in enumerate(chosen, start=1):
-        result.windows.append(ClipWindow(index=idx, start=round(start, 3), end=round(end, 3), score=round(score, 2), reason=reason))
+    for idx, (start, end, score, reason, window_quality) in enumerate(chosen, start=1):
+        result.windows.append(
+            ClipWindow(
+                index=idx,
+                start=round(start, 3),
+                end=round(end, 3),
+                score=round(score, 2),
+                reason=reason,
+                quality=window_quality,
+            )
+        )
     if len(result.windows) < want:
         result.notes.append(
             f"Requested {want} clips but only {len(result.windows)} non-overlapping window(s) fit "

@@ -12,6 +12,61 @@ _SRT_TIME = re.compile(
 _SENTENCE_SPLIT = re.compile(r"(?<=[.!?])\s+")
 _TAG_STRIP = re.compile(r"(?<!\w)[#@][A-Za-z0-9_]+")
 
+SUBTITLE_SOURCE_NONE = "none"
+SUBTITLE_SOURCE_SIDECAR = "sidecar_srt"
+SUBTITLE_SOURCE_CAPTION = "caption_text"
+SPEECH_TRANSCRIPTION_AVAILABLE = False
+
+_NO_STT_NOTE = (
+    "No speech-to-text engine is available in this environment, so subtitles are never "
+    "presented as verified spoken dialogue."
+)
+
+
+def subtitle_provenance(source: str, cue_count: int = 0, *, sidecar: str = "") -> dict:
+    """Describe honestly where burned-in subtitle cues came from.
+
+    There is no local transcription model, so neither source is a verified
+    transcript.  The returned record makes that limitation machine-readable
+    instead of implying the words were transcribed from speech.
+    """
+    normalized = str(source or "none")
+    if normalized in {"sidecar", SUBTITLE_SOURCE_SIDECAR} and cue_count > 0:
+        where = f"author-supplied SRT sidecar ({sidecar})" if sidecar else "an author-supplied SRT sidecar"
+        note = (
+            f"Subtitles were taken from {where}; they were not verified against the audio. "
+            + _NO_STT_NOTE
+        )
+        return {
+            "source": SUBTITLE_SOURCE_SIDECAR,
+            "label": "author-supplied SRT sidecar",
+            "verified_against_speech": False,
+            "transcript": False,
+            "cue_count": cue_count,
+            "note": note,
+        }
+    if normalized in {"caption", SUBTITLE_SOURCE_CAPTION} and cue_count > 0:
+        note = (
+            "Subtitles were generated from the approved caption text and timed evenly across "
+            "the clip; they are on-screen text, not a transcript of spoken words. " + _NO_STT_NOTE
+        )
+        return {
+            "source": SUBTITLE_SOURCE_CAPTION,
+            "label": "caption text (not speech transcription)",
+            "verified_against_speech": False,
+            "transcript": False,
+            "cue_count": cue_count,
+            "note": note,
+        }
+    return {
+        "source": SUBTITLE_SOURCE_NONE,
+        "label": "none",
+        "verified_against_speech": False,
+        "transcript": False,
+        "cue_count": 0,
+        "note": "No subtitle cues were burned in. " + _NO_STT_NOTE,
+    }
+
 
 @dataclass(frozen=True)
 class Cue:

@@ -12,9 +12,17 @@ from .captions import Transport, generate_caption
 from .config import Settings
 from .footage import discover_footage, ingest_manifest, save_manifest
 from .media import MediaError, probe
+from .quality import analyze_media_quality
 from .render import RenderError, render_clip
 from .select import SelectionError, detect_scene_cuts, select_clips
-from .subtitles import build_cues_from_text, cues_from_sidecar
+from .subtitles import (
+    SUBTITLE_SOURCE_NONE,
+    build_cues_from_text,
+    cues_from_sidecar,
+    sidecar_srt_path,
+    subtitle_provenance,
+)
+from .usage import evaluate_usage_rules
 from .util import utc_now
 from .validate import validate_campaign, write_reports
 from .workflow import campaign_out_dir, save_state, state_from_report
@@ -22,6 +30,16 @@ from .workflow import campaign_out_dir, save_state, state_from_report
 
 class PipelineError(RuntimeError):
     """Raised when the pipeline cannot produce clips (with an actionable message)."""
+
+
+def _review_page(settings: Settings, brief: CampaignBrief, out_dir: Path, brief_path: str | Path) -> None:
+    """Best-effort visual review page; never fails the pipeline."""
+    try:
+        from .review import write_review_page
+
+        write_review_page(settings, brief, out_dir, brief_arg=str(brief_path))
+    except Exception:  # noqa: BLE001 - the review page is a convenience artifact
+        pass
 
 
 def run_campaign(
@@ -50,8 +68,10 @@ def run_campaign(
         raise PipelineError("Footage ingestion failed: " + " | ".join(problems))
     log.info("authorized footage accepted", extra={"campaign_id": brief.campaign_id, "assets": len(ingest.assets)})
 
-    # 2. Probe sources ----------------------------------------------------
+    # 2. Probe sources and apply probe-based usage rules -------------------
     candidates = []
+    probe_info: dict[str, object] = {}
+    usage_rejections: list[dict] = []
     run_warnings: list[str] = []
     for asset in ingest.assets:
         try:
@@ -59,13 +79,34 @@ def run_campaign(
         except MediaError as exc:
             run_warnings.append(f"{asset.campaign_relative}: unreadable source ({exc})")
             continue
+        usage = evaluate_usage_rules(brief, asset.path, info)
+        if not usage["ok"]:
+            reason = "footage usage rules: " + "; ".join(usage["failures"])
+            usage_rejections.append({"path": asset.path, "reason": reason})
+            run_warnings.append(f"{asset.campaign_relative}: {reason}")
+            continue
+        probe_info[asset.path] = info
         candidates.append((asset, info))
+    manifest = ingest_manifest(brief, ingest)
+    manifest["rejected"] = list(manifest.get("rejected") or []) + usage_rejections
+    for entry in manifest.get("assets", []):
+        info = probe_info.get(entry.get("path", ""))
+        if info is not None:
+            entry["usage_checks"] = evaluate_usage_rules(brief, entry["path"], info)["checks"]
+            entry["media"] = {
+                "width": info.width,
+                "height": info.height,
+                "duration": info.duration,
+                "has_audio": info.has_audio,
+            }
+    save_manifest(out_dir / "ingest_manifest.json", manifest)
     if not candidates:
-        raise PipelineError("No readable authorized video files. " + " | ".join(run_warnings))
+        raise PipelineError("No authorized, rule-compliant, readable video files. " + " | ".join(run_warnings))
 
     # 3. Select windows across the available footage ----------------------
     selections: list[tuple] = []
     selection_notes: list[str] = []
+    quality_by_asset: dict[str, object] = {}
     remaining = requested
     for asset, info in candidates:
         if remaining <= 0:
@@ -75,10 +116,21 @@ def run_campaign(
         except MediaError as exc:
             cuts = []
             run_warnings.append(f"{asset.campaign_relative}: scene detection failed ({exc}); using uniform windows")
+        quality = analyze_media_quality(
+            settings, asset.path, has_audio=info.has_audio, duration=info.duration
+        )
+        if quality.error:
+            run_warnings.append(
+                f"{asset.campaign_relative}: quality analysis failed ({quality.error}); selecting by scene cuts only"
+            )
+            quality_for_select = None
+        else:
+            quality_for_select = quality
+            quality_by_asset[asset.path] = quality
         sub_brief = brief.model_copy(deep=True)
         sub_brief.selection.clip_count = remaining
         try:
-            sel = select_clips(info, sub_brief, cuts)
+            sel = select_clips(info, sub_brief, cuts, quality_for_select)
         except SelectionError as exc:
             run_warnings.append(f"{asset.campaign_relative}: {exc}")
             continue
@@ -109,10 +161,26 @@ def run_campaign(
                         "end": w.end,
                         "score": w.score,
                         "reason": w.reason,
+                        "quality": w.quality,
                         "scene_cuts_in_source": cuts,
                     }
                     for i, (asset, _, w, cuts) in enumerate(selections, start=1)
                 ],
+                "source_quality": {
+                    rel: {
+                        "duration": getattr(q, "duration", 0.0),
+                        "audio_mean_db": getattr(q, "audio_mean_db", None),
+                        "audio_max_db": getattr(q, "audio_max_db", None),
+                        "black_intervals": [b.to_dict() for b in getattr(q, "black_intervals", [])],
+                        "freeze_intervals": [f.to_dict() for f in getattr(q, "freeze_intervals", [])],
+                        "silence_intervals": [s.to_dict() for s in getattr(q, "silence_intervals", [])],
+                    }
+                    for rel, q in (
+                        (asset.campaign_relative, quality_by_asset.get(asset.path))
+                        for asset, _ in candidates
+                    )
+                    if q is not None
+                },
                 "notes": selection_notes,
                 "warnings": run_warnings,
             },
@@ -133,6 +201,7 @@ def run_campaign(
 
     # 5. Render, caption, record ------------------------------------------
     metas: list[dict] = []
+    used_captions: list[str] = []
     for index, (asset, info, window, _cuts) in enumerate(selections, start=1):
         clip_id = f"clip-{index:02d}"
         clip_dir = out_dir / "clips" / clip_id
@@ -140,21 +209,34 @@ def run_campaign(
         clip_warnings: list[str] = []
 
         caption = generate_caption(
-            brief, settings, clip_index=index, use_llm=use_llm, transport=transport, logger=log
+            brief,
+            settings,
+            clip_index=index,
+            clip_total=len(selections),
+            use_llm=use_llm,
+            transport=transport,
+            logger=log,
+            used_captions=used_captions,
         )
+        used_captions.append(caption.text)
         (clip_dir / "caption.txt").write_text(caption.text + "\n", encoding="utf-8")
 
         cues = []
-        subtitle_source = "none"
+        subtitle_source = SUBTITLE_SOURCE_NONE
         if brief.subtitles_enabled:
             cues = cues_from_sidecar(asset.path, window.start, window.duration)
             if cues:
-                subtitle_source = "sidecar"
+                subtitle_source = "sidecar_srt"
             else:
                 cues = build_cues_from_text(caption.body, window.duration)
-                subtitle_source = "caption" if cues else "none"
+                subtitle_source = "caption_text" if cues else SUBTITLE_SOURCE_NONE
             if not cues:
                 clip_warnings.append("no subtitle text was available; clip rendered without subtitles")
+        subtitle_record = subtitle_provenance(
+            subtitle_source,
+            len(cues),
+            sidecar=sidecar_srt_path(asset.path).name,
+        )
 
         logo_path: Path | None = None
         logo_error: str | None = None
@@ -214,8 +296,16 @@ def run_campaign(
                 "start": window.start,
                 "end": window.end,
                 "window_duration": window.duration,
+                "width": info.width,
+                "height": info.height,
+                "source_duration": info.duration,
+                "has_audio": info.has_audio,
             },
-            "selection": {"score": window.score, "reason": window.reason},
+            "selection": {
+                "score": window.score,
+                "reason": window.reason,
+                "quality": window.quality,
+            },
             "render": {
                 "aspect_ratio": brief.aspect_ratio,
                 "width": target_w,
@@ -227,7 +317,8 @@ def run_campaign(
                 "subtitles_applied": bool(render_info["subtitles_applied"]),
                 "subtitle_file": render_info["subtitle_file"],
                 "subtitle_cues": int(render_info["subtitle_cues"]),
-                "subtitle_source": subtitle_source,
+                "subtitle_source": subtitle_record["source"],
+                "subtitle_provenance": subtitle_record,
                 "logo_required": brief.logo.required,
                 "logo_applied": bool(render_info["logo_applied"]),
                 "logo_asset": render_info["logo_asset"],
@@ -278,6 +369,7 @@ def run_campaign(
         "warnings": run_warnings,
     }
     save_state(out_dir, state)
+    _review_page(settings, brief, out_dir, brief_path)
 
     by_id = {clip["clip_id"]: clip for clip in report["clips"]}
     clip_summaries = []
@@ -293,7 +385,10 @@ def run_campaign(
                 "duration": meta["media"]["duration"],
                 "resolution": f"{meta['media']['width']}x{meta['media']['height']}",
                 "caption_source": meta["caption"]["source"],
+                "caption_quality": (meta["caption"].get("quality") or {}).get("final_score"),
                 "subtitles": meta["render"]["subtitles_applied"],
+                "subtitle_source": meta["render"]["subtitle_source"],
+                "subtitle_note": (meta["render"].get("subtitle_provenance") or {}).get("note", ""),
                 "logo": meta["render"]["logo_applied"],
                 "valid": bool(clip_report.get("valid")),
                 "failures": [c for c in checks if c.get("status") == "fail"],

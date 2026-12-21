@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .brief import CampaignBrief
+from .usage import evaluate_usage_rules
 
 VIDEO_EXTENSIONS = {".mp4", ".mov", ".m4v", ".mkv", ".webm", ".avi"}
 
@@ -72,6 +73,13 @@ def discover_footage(brief: CampaignBrief, campaign_dir: str | Path) -> IngestRe
         result.errors.append(
             "Footage authorization is not confirmed. Set footage.authorization.confirmed: true "
             "and footage.authorization.rights_holder to the owner/license reference in the brief."
+        )
+        return result
+
+    campaign_rules = evaluate_usage_rules(brief, None)
+    if not campaign_rules["ok"]:
+        result.errors.append(
+            "Footage usage rules block this campaign: " + "; ".join(campaign_rules["failures"])
         )
         return result
 
@@ -136,6 +144,15 @@ def discover_footage(brief: CampaignBrief, campaign_dir: str | Path) -> IngestRe
             if explicit:
                 result.rejected.append({"path": str(resolved), "reason": f"unsupported video extension {resolved.suffix or '(none)'}"})
             continue
+        usage = evaluate_usage_rules(brief, resolved)
+        if not usage["ok"]:
+            result.rejected.append(
+                {
+                    "path": str(resolved),
+                    "reason": "footage usage rules: " + "; ".join(usage["failures"]),
+                }
+            )
+            continue
         try:
             rel = str(resolved.relative_to(base))
         except ValueError:
@@ -162,6 +179,7 @@ def ingest_manifest(brief: CampaignBrief, result: IngestResult) -> dict:
     return {
         "campaign_id": brief.campaign_id,
         "authorization": brief.footage.authorization.model_dump(),
+        "usage_rules": brief.footage.usage_rules.model_dump(),
         "allowed_dirs": list(brief.footage.allowed_dirs),
         "assets": [
             {
@@ -170,6 +188,7 @@ def ingest_manifest(brief: CampaignBrief, result: IngestResult) -> dict:
                 "authorized_by": a.authorized_by,
                 "sha256": a.sha256,
                 "size_bytes": a.size_bytes,
+                "usage_checks": evaluate_usage_rules(brief, a.path)["checks"],
             }
             for a in result.assets
         ],

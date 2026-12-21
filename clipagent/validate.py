@@ -17,6 +17,15 @@ from .brief import CampaignBrief
 from .captions import HASHTAG_RE, MAX_INSTAGRAM_HASHTAGS, contains_phrase
 from .config import Settings
 from .media import MediaError, MediaInfo, probe
+from .quality import (
+    BLUR_FAIL,
+    BLUR_WARN,
+    SILENT_MAX_DB,
+    SILENT_MEAN_DB,
+    QualityReport,
+    analyze_media_quality,
+)
+from .usage import evaluate_usage_rules
 from .util import utc_now
 
 DURATION_TOLERANCE = 0.25
@@ -78,6 +87,43 @@ def _inside_allowed_roots(source: Path, brief: CampaignBrief, campaign_dir: Path
 
 def _find_hashtags(text: str) -> list[str]:
     return [tag for tag in HASHTAG_RE.findall(text or "")]
+
+
+_QUALITY_CACHE: dict[tuple, QualityReport] = {}
+
+
+def _rendered_quality(settings: Settings, path: Path, info: MediaInfo) -> QualityReport:
+    """Analyze a rendered clip once per (path, mtime, size, settings) combination."""
+    try:
+        stat = path.stat()
+        mtime, size = stat.st_mtime_ns, stat.st_size
+    except OSError:
+        mtime, size = 0, 0
+    key = (
+        settings.ffmpeg_bin,
+        str(path.resolve()),
+        mtime,
+        size,
+        bool(info.has_audio),
+        round(float(info.duration), 3),
+    )
+    cached = _QUALITY_CACHE.get(key)
+    if cached is not None:
+        return cached
+    report = analyze_media_quality(
+        settings,
+        path,
+        has_audio=bool(info.has_audio),
+        duration=float(info.duration),
+    )
+    if len(_QUALITY_CACHE) >= 128:
+        _QUALITY_CACHE.clear()
+    _QUALITY_CACHE[key] = report
+    return report
+
+
+def _seconds(value: float) -> str:
+    return f"{max(0.0, value):.2f}s"
 
 
 def validate_clip(
@@ -176,6 +222,138 @@ def validate_clip(
             fix="Re-render this clip; check the ffmpeg log for errors or disk space.",
         )
 
+        # --- rendered video/audio quality (independent FFmpeg analysis) ---
+        quality = _rendered_quality(settings, media_path, info)
+        if quality.error:
+            c.add(
+                "media.quality",
+                False,
+                f"Visual/audio quality analysis could not run: {quality.error}",
+                fix="Re-run validate; if this persists, re-render the clip with the bundled FFmpeg.",
+                warn=True,
+            )
+        else:
+            wq = quality.window(0.0, info.duration)
+            black_total = sum(item.duration for item in quality.black_intervals)
+            if wq.black_ratio >= 0.5:
+                c.add(
+                    "media.black_frames",
+                    False,
+                    f"Clip is mostly black ({wq.black_ratio:.0%} of the duration; {_seconds(black_total)} total).",
+                    fix="Select a window without black frames or re-render from the intended source range.",
+                    details={"black_ratio": wq.black_ratio, "black_seconds": round(black_total, 3)},
+                )
+            elif wq.black_ratio >= 0.15:
+                c.add(
+                    "media.black_frames",
+                    False,
+                    f"Clip contains noticeable black frames ({wq.black_ratio:.0%} of the duration; {_seconds(black_total)} total).",
+                    fix="Check the source around this window and choose a cleaner range if the black frames are unintended.",
+                    warn=True,
+                    details={"black_ratio": wq.black_ratio, "black_seconds": round(black_total, 3)},
+                )
+            else:
+                c.add(
+                    "media.black_frames",
+                    True,
+                    "No significant black frames detected.",
+                    details={"black_ratio": wq.black_ratio, "black_seconds": round(black_total, 3)},
+                )
+
+            frozen_total = sum(item.duration for item in quality.freeze_intervals)
+            if wq.frozen_ratio >= 0.8:
+                c.add(
+                    "media.frozen",
+                    False,
+                    f"Clip is almost entirely frozen ({wq.frozen_ratio:.0%} of the duration; {_seconds(frozen_total)} total).",
+                    fix="Pick a window with motion, or replace footage that is a still image encoded as video.",
+                    details={"frozen_ratio": wq.frozen_ratio, "frozen_seconds": round(frozen_total, 3)},
+                )
+            elif wq.frozen_ratio >= 0.4:
+                c.add(
+                    "media.frozen",
+                    False,
+                    f"Clip has long frozen stretches ({wq.frozen_ratio:.0%} of the duration; {_seconds(frozen_total)} total).",
+                    fix="Prefer a source window with continuous motion if the freeze is not intentional.",
+                    warn=True,
+                    details={"frozen_ratio": wq.frozen_ratio, "frozen_seconds": round(frozen_total, 3)},
+                )
+            else:
+                c.add(
+                    "media.frozen",
+                    True,
+                    "No extended frozen frames detected.",
+                    details={"frozen_ratio": wq.frozen_ratio, "frozen_seconds": round(frozen_total, 3)},
+                )
+
+            blur_value = wq.sharpness
+            if blur_value is None:
+                c.add(
+                    "media.sharpness",
+                    True,
+                    "Sharpness metric was not produced by FFmpeg for this clip.",
+                )
+            elif blur_value > BLUR_FAIL:
+                c.add(
+                    "media.sharpness",
+                    False,
+                    f"Clip looks heavily blurred or out of focus (blur metric {blur_value:g}, fail above {BLUR_FAIL:g}).",
+                    fix="Use sharper source footage or re-encode from the original camera file instead of a degraded copy.",
+                    details={"blur_metric": blur_value, "warn_above": BLUR_WARN, "fail_above": BLUR_FAIL},
+                )
+            elif blur_value > BLUR_WARN:
+                c.add(
+                    "media.sharpness",
+                    False,
+                    f"Clip looks soft (blur metric {blur_value:g}, warning above {BLUR_WARN:g}).",
+                    fix="Check that the source is in focus; prefer sharper footage if available.",
+                    warn=True,
+                    details={"blur_metric": blur_value, "warn_above": BLUR_WARN, "fail_above": BLUR_FAIL},
+                )
+            else:
+                c.add(
+                    "media.sharpness",
+                    True,
+                    f"Sharpness looks normal (blur metric {blur_value:g}, lower is sharper).",
+                    details={"blur_metric": blur_value},
+                )
+
+            if not info.has_audio:
+                c.add("media.audio_level", True, "Audio level check skipped (no audio track).")
+            elif quality.audio_error:
+                c.add(
+                    "media.audio_level",
+                    False,
+                    f"Audio level analysis could not run: {quality.audio_error}",
+                    fix="Re-run validate; if this persists, re-render the clip.",
+                    warn=True,
+                )
+            elif quality.audio_mean_db is None:
+                c.add(
+                    "media.audio_level",
+                    False,
+                    "Audio level could not be measured.",
+                    fix="Re-render the clip so a standard AAC track is present.",
+                    warn=True,
+                )
+            else:
+                peak_db = quality.audio_max_db
+                effectively_silent = quality.audio_mean_db <= SILENT_MEAN_DB or (
+                    peak_db is not None and peak_db <= SILENT_MAX_DB
+                )
+                c.add(
+                    "media.audio_level",
+                    not effectively_silent,
+                    f"Audio is audible (mean {quality.audio_mean_db:g} dB"
+                    + (f", peak {peak_db:g} dB)." if peak_db is not None else ").")
+                    if not effectively_silent
+                    else f"Audio track is effectively silent (mean {quality.audio_mean_db:g} dB"
+                    + (f", peak {peak_db:g} dB)." if peak_db is not None else ")."),
+                    fix="Use footage with audible sound, or lower/disable the audio-level warning if silent clips are intended.",
+                    warn=True,
+                    details={"mean_db": quality.audio_mean_db, "peak_db": peak_db},
+                )
+
     # --- footage provenance --------------------------------------------
     auth_ok = brief.footage.authorization.is_authorized()
     c.add(
@@ -231,6 +409,42 @@ def validate_clip(
         fix="Re-run the pipeline so the clip records footage.authorization (rights holder and note).",
     )
 
+    # --- footage usage rules ---------------------------------------------
+    source_media = None
+    if source.get("width") and source.get("height"):
+        source_media = {
+            "width": source.get("width"),
+            "height": source.get("height"),
+            "duration": source.get("source_duration", source.get("window_duration")),
+        }
+    usage = evaluate_usage_rules(brief, src_path_raw or None, source_media)
+    if usage["failures"]:
+        c.add(
+            "provenance.usage_rules",
+            False,
+            "Footage usage rules failed: " + "; ".join(usage["failures"]),
+            fix=(
+                "Use footage that satisfies footage.usage_rules (or update the rules in the brief), "
+                "then re-run: python -m clipagent run <brief>"
+            ),
+            details={"failures": list(usage["failures"])},
+        )
+    elif usage["not_checked"]:
+        c.add(
+            "provenance.usage_rules",
+            False,
+            "Footage usage rules could not be fully checked: " + "; ".join(usage["not_checked"]),
+            fix="Re-run the pipeline so source resolution/duration are recorded in clip metadata.",
+            warn=True,
+            details={"not_checked": list(usage["not_checked"])},
+        )
+    else:
+        c.add(
+            "provenance.usage_rules",
+            True,
+            "Footage use satisfies the brief's usage rules (campaign use and source file).",
+        )
+
     # --- logo -----------------------------------------------------------
     if not brief.logo.required:
         c.add("branding.logo", True, "Logo overlay is not required by the brief.")
@@ -258,14 +472,44 @@ def validate_clip(
     else:
         sub_applied = bool(render.get("subtitles_applied"))
         cue_count = int(render.get("subtitle_cues") or 0)
+        sub_source = str(render.get("subtitle_source") or "caption_text")
+        source_label = {
+            "sidecar_srt": "author-supplied SRT sidecar",
+            "sidecar": "author-supplied SRT sidecar",
+            "caption_text": "caption text",
+            "caption": "caption text",
+            "none": "none",
+        }.get(sub_source, sub_source)
         c.add(
             "subtitles.burned",
             sub_applied and cue_count >= 1,
-            f"Subtitles burned in ({cue_count} cue(s), source: {render.get('subtitle_source', 'caption')})."
+            f"Subtitles burned in ({cue_count} cue(s), source: {source_label})."
             if sub_applied and cue_count >= 1
             else "Brief requires subtitles, but none were burned into the video.",
             fix="Provide non-empty caption text or a sidecar .srt next to the footage and re-render (or set subtitles_enabled: false).",
         )
+        if sub_applied and cue_count >= 1:
+            if sub_source in {"sidecar_srt", "sidecar"}:
+                provenance_message = (
+                    "Subtitle cues come from an author-supplied SRT sidecar; they were not verified "
+                    "against speech because no speech-to-text engine is available."
+                )
+            elif sub_source in {"caption_text", "caption"}:
+                provenance_message = (
+                    "Subtitle cues were timed from the caption text, not transcribed from speech. "
+                    "No speech-to-text engine is available, so dialogue is never invented or presented as transcribed."
+                )
+            else:
+                provenance_message = (
+                    "Subtitle provenance is unknown; no speech-to-text engine is available, so any "
+                    "dialogue should be treated as unverified."
+                )
+            c.add(
+                "subtitles.provenance",
+                True,
+                provenance_message,
+                details={"source": sub_source, "verified_against_speech": False, "speech_to_text_available": False},
+            )
 
     # --- caption --------------------------------------------------------
     cap_text = str(caption.get("text") or "")
@@ -339,6 +583,21 @@ def validate_clip(
         details={"missing": missing_mentions, "required": list(brief.mentions)},
     )
 
+    attribution = brief.footage.usage_rules.attribution.strip()
+    if attribution:
+        attr_ok = contains_phrase(cap_text, attribution)
+        c.add(
+            "caption.footage_attribution",
+            attr_ok,
+            f"Required footage credit is present: \"{attribution}\"."
+            if attr_ok
+            else f"Missing required footage credit: \"{attribution}\".",
+            fix=f"Add the footage credit verbatim to the caption: \"{attribution}\". Then re-run validate (or edit with: python -m clipagent caption <brief> --clip {clip_id} --text \"...\").",
+            details={"required": attribution},
+        )
+    else:
+        c.add("caption.footage_attribution", True, "No footage attribution/credit is required by the brief.")
+
     failures = [item for item in c.items if item.status == "fail"]
     return {
         "clip_id": clip_id,
@@ -389,6 +648,39 @@ def validate_global(
             else "Ingest manifest reports problems: " + "; ".join(manifest_errors)
         ),
         fix="Confirm footage.authorization in the brief and run: python -m clipagent ingest <brief>.",
+    )
+
+    missing_assets: list[str] = []
+    if brief.logo.required:
+        if not brief.logo.asset:
+            missing_assets.append("logo.asset is not set")
+        else:
+            logo_raw = Path(brief.logo.asset)
+            logo_path = logo_raw if logo_raw.is_absolute() else campaign_dir / logo_raw
+            if not logo_path.is_file():
+                missing_assets.append(f"logo asset {brief.logo.asset}")
+    for raw in brief.footage.assets:
+        asset_raw = Path(raw)
+        asset_path = asset_raw if asset_raw.is_absolute() else campaign_dir / asset_raw
+        if not asset_path.is_file():
+            missing_assets.append(f"footage asset {raw}")
+    checks.add(
+        "campaign.required_assets",
+        not missing_assets,
+        "All required campaign assets exist." if not missing_assets
+        else "Missing required asset(s): " + "; ".join(missing_assets),
+        fix="Add the missing file(s) at the paths referenced by the brief (or update the brief), then re-run.",
+        details={"missing": missing_assets},
+    )
+
+    usage = evaluate_usage_rules(brief, None)
+    checks.add(
+        "campaign.footage_usage",
+        bool(usage["ok"]),
+        "Campaign use satisfies the brief's footage usage rules." if usage["ok"]
+        else "Footage usage rules block this campaign: " + "; ".join(usage["failures"]),
+        fix="Adjust footage.usage_rules or the intended use in the brief so this campaign use is permitted, then re-run.",
+        details={"failures": list(usage["failures"])},
     )
     return checks.items
 

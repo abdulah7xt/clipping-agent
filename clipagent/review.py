@@ -1,0 +1,252 @@
+"""Beginner-friendly local review page (review.html) for a campaign.
+
+The page is a single self-contained HTML file that points at the rendered
+``clips/<clip_id>/clip.mp4`` files with relative links, so it works offline
+from disk and never needs a server or any external asset.
+"""
+
+from __future__ import annotations
+
+import html
+import json
+from pathlib import Path
+
+from .brief import CampaignBrief
+from .config import Settings
+from .util import utc_now
+
+_STATUS_HELP = {
+    "draft": "Needs fixing before approval (see failures below).",
+    "validated": "Ready for review: approve it or reject it.",
+    "approved": "Approved. Export it or publish (publishing is gated).",
+    "exported": "Included in a draft export package. Still not published.",
+    "published": "Published to Instagram. No more edits.",
+    "publish_failed": "Publishing failed; approval was kept so you can retry or export.",
+    "rejected": "Rejected by a reviewer. Edit the caption or restore it to reconsider.",
+}
+
+
+def review_path(out_dir: str | Path) -> Path:
+    return Path(out_dir) / "review.html"
+
+
+def _load_json(path: Path) -> dict:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _e(value: object) -> str:
+    return html.escape(str(value if value is not None else ""), quote=True)
+
+
+def _badge(status: str) -> str:
+    css = "".join(ch if ch.isalnum() else "-" for ch in status.lower()) or "unknown"
+    return f'<span class="badge status-{css}">{_e(status)}</span>'
+
+
+def _check_list(checks: list[dict], statuses: tuple[str, ...]) -> str:
+    items = [chk for chk in checks if chk.get("status") in statuses]
+    if not items:
+        return '<p class="muted">None.</p>'
+    rows: list[str] = []
+    for chk in items:
+        line = f"<strong>{_e(chk.get('id'))}</strong>: {_e(chk.get('message'))}"
+        if chk.get("fix"):
+            line += f'<br><span class="fix">Fix: {_e(chk["fix"])}</span>'
+        rows.append(f"<li>{line}</li>")
+    return "<ul>" + "".join(rows) + "</ul>"
+
+
+def _caption_quality(caption: dict) -> str:
+    quality = caption.get("quality")
+    if not isinstance(quality, dict):
+        return ""
+    score = quality.get("final_score", quality.get("score"))
+    if score is None:
+        return ""
+    method = quality.get("method") or "heuristic"
+    return f"Quality score {score}/100 ({_e(method)})."
+
+
+def build_review_html(
+    settings: Settings,
+    brief: CampaignBrief,
+    out_dir: str | Path,
+    *,
+    state: dict | None = None,
+    brief_arg: str = "<brief>",
+) -> str:
+    """Return the review page HTML for a campaign output folder."""
+    _ = settings
+    out_path = Path(out_dir).resolve()
+    state_data = state if isinstance(state, dict) else _load_json(out_path / "state.json")
+    report = _load_json(out_path / "validation_report.json")
+    clips_state = state_data.get("clips") if isinstance(state_data.get("clips"), dict) else {}
+    report_clips = {
+        clip.get("clip_id"): clip
+        for clip in report.get("clips", [])
+        if isinstance(clip, dict) and clip.get("clip_id")
+    }
+
+    summary = report.get("summary") or {}
+    overall = "PASS" if report.get("valid") else "FAIL"
+    overall_css = "pass" if report.get("valid") else "fail"
+    brief_cmd = f'"{brief_arg}"'
+    cards: list[str] = []
+
+    clip_ids = list(clips_state.keys())
+    for meta_dir in sorted((out_path / "clips").glob("*/clip.json")):
+        cid = meta_dir.parent.name
+        if cid not in clip_ids:
+            clip_ids.append(cid)
+    if not clip_ids:
+        cards.append("<p>No clips have been rendered yet. Run <code>python -m clipagent run " + _e(brief_cmd) + "</code>.</p>")
+
+    for clip_id in clip_ids:
+        clip_dir = out_path / "clips" / clip_id
+        meta = _load_json(clip_dir / "clip.json")
+        entry = clips_state.get(clip_id) or {}
+        status = str(entry.get("status") or "unknown")
+        clip_report = report_clips.get(clip_id) or {}
+        checks = clip_report.get("checks") if isinstance(clip_report.get("checks"), list) else []
+        caption = meta.get("caption") or {}
+        caption_text = str(caption.get("text") or "")
+        source = meta.get("source") or {}
+        render = meta.get("render") or {}
+        media = meta.get("media") or {}
+        provenance = render.get("subtitle_provenance") or {}
+        source_label = str(source.get("campaign_relative") or Path(str(source.get("path") or "")).name or "unknown")
+        video_src = f"clips/{clip_id}/clip.mp4"
+
+        failing = sum(1 for chk in checks if chk.get("status") == "fail")
+        warning_count = sum(1 for chk in checks if chk.get("status") == "warn")
+        video_html = (
+            f'<video controls preload="metadata" playsinline src="{_e(video_src)}"></video>'
+            if (clip_dir / "clip.mp4").is_file()
+            else '<p class="fail">Rendered clip.mp4 is missing.</p>'
+        )
+        rejection = entry.get("rejection") or {}
+        rejection_html = ""
+        if status == "rejected" and rejection:
+            rejection_html = (
+                f'<p class="rejection">Rejected by {_e(rejection.get("by", "?"))} at '
+                f"{_e(rejection.get('at', ''))}: {_e(rejection.get('reason', ''))}</p>"
+            )
+        restore_html = (
+            f'<p><strong>Restore this clip:</strong> <code>python -m clipagent restore {_e(brief_cmd)} --clip {_e(clip_id)}</code></p>'
+            if status == "rejected"
+            else ""
+        )
+        caption_source = caption.get("source", "unknown")
+        warnings = meta.get("caption", {}).get("warnings") or []
+        caption_warnings = (
+            "<p class=\"muted\">Caption notes: " + _e("; ".join(str(w) for w in warnings)) + "</p>"
+            if warnings
+            else ""
+        )
+        details_open = " open" if failing or warning_count else ""
+        cards.append(
+            f"""
+<article class="clip" id="{_e(clip_id)}">
+  <header>
+    <h2>{_e(clip_id)} {_badge(status)}</h2>
+    <p class="muted">{_e(_STATUS_HELP.get(status, ""))}</p>
+  </header>
+  {rejection_html}
+  <div class="layout">
+    <div class="video">{video_html}</div>
+    <div class="details">
+      <p><strong>Source:</strong> {_e(source_label)} &middot; {float(source.get("start", 0)):g}s&ndash;{float(source.get("end", 0)):g}s</p>
+      <p><strong>File:</strong> {_e(media.get("width", "?"))}x{_e(media.get("height", "?"))}, {float(media.get("duration", 0) or 0):g}s,
+         {_e((media.get("video_codec") or "?") + "/" + (media.get("pix_fmt") or "?"))}, {float(media.get("fps", 0) or 0):g} fps,
+         audio: {'yes' if media.get('has_audio') else 'no'}</p>
+      <p><strong>Logo:</strong> {'applied' if render.get('logo_applied') else ('required but missing' if render.get('logo_required') else 'not required')}
+         &middot; <strong>Subtitles:</strong> {_e(render.get("subtitle_source") or "none")}</p>
+      {f'<p class="note">{_e(provenance.get("note", ""))}</p>' if provenance.get("note") else ""}
+      <h3>Caption</h3>
+      <pre class="caption">{_e(caption_text)}</pre>
+      <p class="muted">Caption source: {_e(caption_source)}. {_caption_quality(caption)}</p>
+      {caption_warnings}
+      <p class="muted">Failures: {failing} &middot; Warnings: {warning_count}
+         &middot; Validation: {'PASS' if clip_report.get('valid') else 'FAIL'}</p>
+      <details{details_open}>
+        <summary>Validation details</summary>
+        <h4>Failures and fixes</h4>
+        {_check_list(checks, ("fail",))}
+        <h4>Warnings</h4>
+        {_check_list(checks, ("warn",))}
+        <h4>Passed checks</h4>
+        {_check_list(checks, ("pass",))}
+      </details>
+      <div class="actions">
+        <p><strong>Fix / edit the caption:</strong> <code>python -m clipagent caption {_e(brief_cmd)} --clip {_e(clip_id)} --text "New caption text"</code></p>
+        <p><strong>Approve this clip:</strong> <code>python -m clipagent approve {_e(brief_cmd)} --clip {_e(clip_id)} --by "Your Name"</code></p>
+        <p><strong>Reject this clip:</strong> <code>python -m clipagent reject {_e(brief_cmd)} --clip {_e(clip_id)} --reason "What to change"</code></p>
+        {restore_html}
+      </div>
+    </div>
+  </div>
+</article>"""
+        )
+
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Clip review - {_e(brief.title)}</title>
+<style>
+  :root {{ color-scheme: light dark; --border: #8884; --muted: #777; --ok: #1b7f3b; --bad: #b3261e; --warn: #8a5a00; }}
+  body {{ font-family: system-ui, -apple-system, "Segoe UI", sans-serif; margin: 0; padding: 24px; line-height: 1.45; }}
+  h1 {{ margin: 0 0 4px; }} h2 {{ margin: 0; font-size: 1.25rem; }}
+  .muted {{ color: var(--muted); font-size: 0.92rem; }}
+  .note {{ border-left: 3px solid var(--border); padding-left: 10px; font-size: 0.92rem; }}
+  .clip {{ border: 1px solid var(--border); border-radius: 12px; padding: 16px; margin: 18px 0; }}
+  .layout {{ display: grid; grid-template-columns: minmax(220px, 320px) 1fr; gap: 20px; align-items: start; }}
+  video {{ width: 100%; max-height: 560px; border-radius: 10px; background: #000; }}
+  pre.caption {{ white-space: pre-wrap; word-break: break-word; background: #8881; padding: 12px; border-radius: 8px; margin: 6px 0; }}
+  code {{ background: #8881; padding: 1px 5px; border-radius: 4px; font-size: 0.9em; }}
+  .badge {{ display: inline-block; padding: 2px 9px; border-radius: 999px; font-size: 0.78rem; font-weight: 600; background: #8883; vertical-align: middle; }}
+  .status-validated, .status-approved {{ background: #1b7f3b33; color: var(--ok); }}
+  .status-draft, .status-rejected, .status-publish-failed {{ background: #b3261e33; color: var(--bad); }}
+  .status-exported, .status-published {{ background: #1f5fa833; color: #1f5fa8; }}
+  .rejection {{ color: var(--bad); }}
+  .fix {{ color: var(--warn); }}
+  .actions p {{ margin: 6px 0; font-size: 0.92rem; }}
+  @media (max-width: 760px) {{ .layout {{ grid-template-columns: 1fr; }} }}
+</style>
+</head>
+<body>
+<h1>Clip review &mdash; {_e(brief.title)}</h1>
+<p class="muted">Campaign <code>{_e(brief.campaign_id)}</code> &middot; {_e(brief.aspect_ratio)} &middot; clips requested: {brief.selection.clip_count} &middot; generated {_e(utc_now())}</p>
+<p>Overall validation: <strong class="{overall_css}">{overall}</strong>
+   ({summary.get("passed", 0)} passed, {summary.get("failed", 0)} failed, {summary.get("warnings", 0)} warnings)
+   &middot; captions: deterministic quality checks; subtitles are never presented as verified speech transcripts.</p>
+<p class="muted">Open the video on each card, read the caption, then approve or reject each clip individually. Nothing on this page publishes anything.</p>
+{''.join(cards)}
+<p class="muted">Also see <a href="validation_report.md">validation_report.md</a> and <a href="validation_report.json">validation_report.json</a>.</p>
+</body>
+</html>
+"""
+
+
+def write_review_page(
+    settings: Settings,
+    brief: CampaignBrief,
+    out_dir: str | Path,
+    *,
+    state: dict | None = None,
+    brief_arg: str = "<brief>",
+) -> Path:
+    """Write ``review.html`` into the campaign output folder and return its path."""
+    out_path = Path(out_dir).resolve()
+    out_path.mkdir(parents=True, exist_ok=True)
+    path = review_path(out_path)
+    path.write_text(
+        build_review_html(settings, brief, out_path, state=state, brief_arg=brief_arg),
+        encoding="utf-8",
+    )
+    return path

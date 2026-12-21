@@ -125,3 +125,47 @@ def test_end_to_end_cli_workflow(monkeypatch, tmp_path: Path, make_campaign, cap
 
     assert main(["publish", str(brief_path), "--dry-run"]) == 0
     assert "dry-run requested" in capsys.readouterr().out
+
+def test_cli_new_review_reject_restore_and_caption(monkeypatch, tmp_path: Path, make_campaign, capsys) -> None:
+    _isolate(monkeypatch, tmp_path)
+    _brief, brief_path, campaign_dir = make_campaign(
+        "review-camp", mutate=lambda data: data["selection"].update(clip_count=1)
+    )
+    out_dir = tmp_path / "out" / "review-camp"
+    assert main(["run", str(brief_path), "--no-llm"]) == 0
+    capsys.readouterr()
+    assert (out_dir / "review.html").is_file()
+
+    assert main(["review", str(brief_path)]) == 0
+    out = capsys.readouterr().out
+    assert "Review for review-camp" in out
+    assert "clip-01 [validated]" in out
+    assert "Approve:" in out and "Reject:" in out
+
+    assert main(["review", str(brief_path), "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["campaign_id"] == "review-camp"
+    assert payload["clips"][0]["clip_id"] == "clip-01"
+
+    assert main(["reject", str(brief_path), "--clip", "clip-01", "--reason", "Hook is weak"]) == 0
+    assert "Rejected: clip-01" in capsys.readouterr().out
+    assert main(["approve", str(brief_path), "--clip", "clip-01"]) == 1
+    assert "rejected" in capsys.readouterr().err
+    assert main(["reject", str(brief_path)]) == 2  # needs --clip or --all
+
+    assert main(["restore", str(brief_path), "--clip", "clip-01"]) == 0
+    assert "Restored clip-01 -> validated" in capsys.readouterr().out
+
+    assert main(["caption", str(brief_path), "--clip", "clip-01", "--text", "Manual caption."]) == 0
+    out = capsys.readouterr().out
+    assert "Updated caption for clip-01" in out
+    assert "Validation PASSED" in out
+    caption_file = (out_dir / "clips" / "clip-01" / "caption.txt").read_text(encoding="utf-8")
+    assert caption_file.strip().startswith("Manual caption.")
+    assert "Built for creators" in caption_file and "#TestTag" in caption_file
+    assert main(["caption", str(brief_path), "--clip", "clip-01"]) == 2  # --text or --file required
+
+    assert main(["approve", str(brief_path), "--clip", "clip-01", "--by", "qa"]) == 0
+    assert "Approved: clip-01" in capsys.readouterr().out
+    assert main(["export", str(brief_path)]) == 0
+    assert "Exported 1 clip(s): clip-01" in capsys.readouterr().out

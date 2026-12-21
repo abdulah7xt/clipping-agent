@@ -2,11 +2,15 @@
 
 Status flow per clip:
     draft -> validated -> approved -> exported -> published
+      |          |            |          |
+      +----------+------------+----------+-> rejected (can be edited/restored)
                                \\-> publish_failed (approval kept, retry allowed)
 
 Rules enforced here:
-  * only validated clips can be approved;
+  * only validated, non-rejected clips can be approved;
   * only approved/exported clips can be exported or published;
+  * editing a caption re-renders the clip, re-validates it and clears approval;
+  * rejecting a clip excludes it from approval/export/publish until restored;
   * nothing is ever published automatically;
   * when publishing is disabled or unconfigured, publish falls back to export.
 """
@@ -20,8 +24,18 @@ import zipfile
 from pathlib import Path
 
 from .brief import CampaignBrief
+from .captions import manual_caption
 from .config import Settings
 from .logging_setup import redact
+from .media import MediaError, probe
+from .render import RenderError, render_clip
+from .subtitles import (
+    SUBTITLE_SOURCE_NONE,
+    build_cues_from_text,
+    cues_from_sidecar,
+    sidecar_srt_path,
+    subtitle_provenance,
+)
 from .util import utc_now
 
 STATUS_DRAFT = "draft"
@@ -30,9 +44,17 @@ STATUS_APPROVED = "approved"
 STATUS_EXPORTED = "exported"
 STATUS_PUBLISHED = "published"
 STATUS_PUBLISH_FAILED = "publish_failed"
+STATUS_REJECTED = "rejected"
 
 PUBLISHABLE_STATUSES = {STATUS_APPROVED, STATUS_EXPORTED, STATUS_PUBLISH_FAILED}
 REAPPROVABLE_STATUSES = {STATUS_APPROVED, STATUS_EXPORTED, STATUS_PUBLISH_FAILED}
+REJECTABLE_STATUSES = {
+    STATUS_DRAFT,
+    STATUS_VALIDATED,
+    STATUS_APPROVED,
+    STATUS_EXPORTED,
+    STATUS_PUBLISH_FAILED,
+}
 
 
 class WorkflowError(RuntimeError):
@@ -91,6 +113,7 @@ def _clip_entry(clip_id: str, valid: bool, validation: dict) -> dict:
         "status": STATUS_VALIDATED if valid else STATUS_DRAFT,
         "validation": validation,
         "approval": None,
+        "rejection": None,
         "export": None,
         "publish": None,
     }
@@ -129,6 +152,10 @@ def sync_state_with_report(out_dir: str | Path, state: dict, report: dict, brief
         summary = _clip_summary(clip)
         old = old_clips.get(clip_id)
         if old and old.get("status") == STATUS_PUBLISHED:
+            entry = dict(old)
+            entry["validation"] = summary
+        elif old and old.get("status") == STATUS_REJECTED:
+            # Rejection is a human decision; re-validating alone does not undo it.
             entry = dict(old)
             entry["validation"] = summary
         elif summary["valid"] and old and old.get("status") in {
@@ -210,6 +237,13 @@ def approve_clips(
             already_published.append(clip_id)
         elif status in REAPPROVABLE_STATUSES:
             already.append(clip_id)
+        elif status == STATUS_REJECTED:
+            rejection = entry.get("rejection") or {}
+            errors.append(
+                f"{clip_id}: clip is rejected ({rejection.get('reason', 'no reason given')}). "
+                f"Edit its caption (python -m clipagent caption <brief> --clip {clip_id} ...) "
+                f"or restore it (python -m clipagent restore <brief> --clip {clip_id}) before approving."
+            )
         elif status == STATUS_VALIDATED and (entry.get("validation") or {}).get("valid"):
             to_approve.append(clip_id)
         else:
@@ -228,6 +262,308 @@ def approve_clips(
             entry["approval"] = {"by": approved_by, "at": at}
         save_state(out_dir, state)
     return {"out_dir": str(out_dir), "approved": to_approve, "already_approved": already, "already_published": already_published}
+
+
+def _invalidate_export(out_dir: Path, brief: CampaignBrief, state: dict) -> bool:
+    """Remove a stale draft export package and roll exported clips back to approved."""
+    export_dir = out_dir / "export"
+    zip_path = out_dir / f"{brief.campaign_id}-export.zip"
+    had_package = export_dir.exists() or zip_path.is_file()
+    if export_dir.exists():
+        shutil.rmtree(export_dir, ignore_errors=True)
+    if zip_path.is_file():
+        try:
+            zip_path.unlink()
+        except OSError:
+            pass
+    for entry in state.get("clips", {}).values():
+        if entry.get("status") == STATUS_EXPORTED:
+            entry["status"] = STATUS_APPROVED
+            entry["export"] = None
+    return had_package
+
+
+def _refresh_review_page(settings: Settings, brief: CampaignBrief, out_dir: Path, brief_path: str | Path) -> None:
+    try:
+        from .review import write_review_page
+
+        write_review_page(settings, brief, out_dir, brief_arg=str(brief_path))
+    except Exception:  # noqa: BLE001 - convenience artifact only
+        pass
+
+
+def reject_clips(
+    settings: Settings,
+    brief: CampaignBrief,
+    brief_path: str | Path,
+    clip_ids: list[str] | None = None,
+    *,
+    reason: str = "",
+    rejected_by: str = "cli-user",
+) -> dict:
+    """Reject clips so they are excluded from approval, export and publishing."""
+    out_dir = campaign_out_dir(settings, brief.campaign_id)
+    state = load_state(out_dir, brief.campaign_id)
+    targets = _resolve_targets(state, clip_ids)
+    at = utc_now()
+    reason_text = " ".join((reason or "").split()) or "No reason given"
+    rejected: list[str] = []
+    already_rejected: list[str] = []
+    skipped_published: list[str] = []
+    invalidated_export = False
+    for clip_id in targets:
+        entry = state["clips"][clip_id]
+        status = entry.get("status")
+        if status == STATUS_PUBLISHED:
+            skipped_published.append(clip_id)
+            continue
+        if status == STATUS_REJECTED:
+            already_rejected.append(clip_id)
+            continue
+        had_export = status == STATUS_EXPORTED or bool(entry.get("export"))
+        entry["approval"] = None
+        entry["status"] = STATUS_REJECTED
+        entry["rejection"] = {"by": rejected_by, "at": at, "reason": reason_text}
+        if had_export:
+            entry["export"] = None
+            invalidated_export = _invalidate_export(out_dir, brief, state) or invalidated_export
+        rejected.append(clip_id)
+    if rejected or invalidated_export:
+        save_state(out_dir, state)
+    if rejected:
+        _refresh_review_page(settings, brief, out_dir, brief_path)
+    return {
+        "out_dir": str(out_dir),
+        "rejected": rejected,
+        "already_rejected": already_rejected,
+        "skipped_published": skipped_published,
+        "invalidated_export": invalidated_export,
+    }
+
+
+def restore_clips(
+    settings: Settings,
+    brief: CampaignBrief,
+    brief_path: str | Path,
+    clip_ids: list[str] | None = None,
+) -> dict:
+    """Undo a rejection; the clip returns to validated/draft based on its last validation."""
+    out_dir = campaign_out_dir(settings, brief.campaign_id)
+    state = load_state(out_dir, brief.campaign_id)
+    targets = _resolve_targets(state, clip_ids)
+    restored: list[str] = []
+    statuses: dict[str, str] = {}
+    not_rejected: list[str] = []
+    for clip_id in targets:
+        entry = state["clips"][clip_id]
+        if entry.get("status") != STATUS_REJECTED:
+            not_rejected.append(clip_id)
+            continue
+        valid = bool((entry.get("validation") or {}).get("valid"))
+        entry["status"] = STATUS_VALIDATED if valid else STATUS_DRAFT
+        entry["rejection"] = None
+        restored.append(clip_id)
+        statuses[clip_id] = entry["status"]
+    if restored:
+        save_state(out_dir, state)
+        _refresh_review_page(settings, brief, out_dir, brief_path)
+    return {"out_dir": str(out_dir), "restored": restored, "statuses": statuses, "not_rejected": not_rejected}
+
+
+def edit_clip_caption(
+    settings: Settings,
+    brief: CampaignBrief,
+    brief_path: str | Path,
+    clip_id: str,
+    text: str,
+    *,
+    exact: bool = False,
+    edited_by: str = "cli-user",
+) -> dict:
+    """Replace a clip's caption, re-render its burned-in subtitles and re-validate.
+
+    By default (``exact=False``) missing mandatory phrases, footage attribution,
+    mentions and hashtags are re-applied deterministically, just like generated
+    captions.  With ``exact=True`` the text is kept verbatim and validation
+    reports anything missing.  Editing clears approval and any stale export.
+    """
+    from .validate import validate_campaign, write_reports
+
+    brief_path = Path(brief_path).resolve()
+    out_dir = campaign_out_dir(settings, brief.campaign_id)
+    state = load_state(out_dir, brief.campaign_id)
+    clip_id = _resolve_targets(state, [clip_id])[0]
+    entry = state["clips"][clip_id]
+    if entry.get("status") == STATUS_PUBLISHED:
+        raise WorkflowError(f"{clip_id} is already published and can no longer be edited.")
+
+    meta_path = out_dir / "clips" / clip_id / "clip.json"
+    if not meta_path.is_file():
+        raise WorkflowError(f"{clip_id}: clip.json is missing; re-render the campaign first.")
+    try:
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise WorkflowError(f"{clip_id}: clip.json is unreadable: {exc}") from exc
+
+    try:
+        caption = manual_caption(brief, text, exact=exact, clip_index=int(meta.get("index") or 1))
+    except ValueError as exc:
+        raise WorkflowError(str(exc)) from exc
+
+    source_info = meta.get("source") or {}
+    source_path = Path(str(source_info.get("path") or ""))
+    if not source_path.is_file():
+        raise WorkflowError(
+            f"{clip_id}: source footage is missing ({source_info.get('path')!r}); cannot re-render subtitles."
+        )
+    render_meta = meta.get("render") or {}
+    media_rel = str((meta.get("media") or {}).get("path") or f"clips/{clip_id}/clip.mp4")
+    clip_output = (out_dir / media_rel).resolve()
+    start = float(source_info.get("start", 0.0))
+    duration = float(source_info.get("window_duration") or (float(source_info.get("end", 0.0)) - start))
+    if duration <= 0:
+        raise WorkflowError(f"{clip_id}: clip window duration is invalid; re-render the campaign.")
+    target_w, target_h = brief.resolved_dimensions()
+    width = int(render_meta.get("width") or target_w)
+    height = int(render_meta.get("height") or target_h)
+
+    cues = []
+    subtitle_source = SUBTITLE_SOURCE_NONE
+    if brief.subtitles_enabled:
+        cues = cues_from_sidecar(source_path, start, duration)
+        if cues:
+            subtitle_source = "sidecar_srt"
+        else:
+            cues = build_cues_from_text(caption.body, duration)
+            subtitle_source = "caption_text" if cues else SUBTITLE_SOURCE_NONE
+    provenance = subtitle_provenance(subtitle_source, len(cues), sidecar=sidecar_srt_path(source_path).name)
+
+    logo_path: Path | None = None
+    logo_error: str | None = None
+    if brief.logo.required:
+        candidates: list[Path] = []
+        recorded_logo = render_meta.get("logo_asset")
+        if recorded_logo:
+            candidates.append(Path(str(recorded_logo)))
+        if brief.logo.asset:
+            raw_logo = Path(brief.logo.asset)
+            candidates.append(raw_logo if raw_logo.is_absolute() else brief_path.parent / raw_logo)
+        for candidate in candidates:
+            candidate = candidate.resolve()
+            if candidate.is_file():
+                logo_path = candidate
+                break
+        if logo_path is None:
+            logo_error = f"logo asset not found: {brief.logo.asset or '(logo.asset not set)'}"
+    has_audio = bool(source_info.get("has_audio", (meta.get("media") or {}).get("has_audio", True)))
+
+    try:
+        render_info = render_clip(
+            settings,
+            source=source_path,
+            output=clip_output,
+            start=start,
+            duration=duration,
+            width=width,
+            height=height,
+            fps=brief.export.fps,
+            crf=brief.export.crf,
+            preset=brief.export.preset,
+            audio_bitrate=brief.export.audio_bitrate,
+            cues=cues,
+            logo_path=logo_path,
+            logo_position=brief.logo.position,
+            logo_width_fraction=brief.logo.width_fraction,
+            logo_opacity=brief.logo.opacity,
+            has_audio=has_audio,
+        )
+    except RenderError as exc:
+        raise WorkflowError(f"Re-rendering {clip_id} failed: {exc}") from exc
+    try:
+        rendered = probe(settings, clip_output)
+    except MediaError as exc:
+        raise WorkflowError(f"Re-rendered {clip_id} could not be verified: {exc}") from exc
+
+    now = utc_now()
+    old_text = str((meta.get("caption") or {}).get("text") or "").strip()
+    history = meta.get("caption_history") if isinstance(meta.get("caption_history"), list) else []
+    if old_text and old_text != caption.text.strip():
+        history.append({"text": old_text, "replaced_at": now, "replaced_by": edited_by, "exact": exact})
+    meta["caption"] = caption.to_dict()
+    meta["caption_history"] = history
+    meta["edited"] = {"by": edited_by, "at": now, "exact": exact, "rerendered": True}
+    render_meta.update(
+        {
+            "subtitles_applied": bool(render_info["subtitles_applied"]),
+            "subtitle_file": render_info["subtitle_file"],
+            "subtitle_cues": int(render_info["subtitle_cues"]),
+            "subtitle_source": provenance["source"],
+            "subtitle_provenance": provenance,
+            "logo_applied": bool(render_info["logo_applied"]),
+            "logo_asset": render_info["logo_asset"],
+            "logo_error": logo_error,
+        }
+    )
+    meta["render"] = render_meta
+    meta["media"] = {
+        "path": media_rel,
+        "duration": rendered.duration,
+        "width": rendered.width,
+        "height": rendered.height,
+        "fps": rendered.fps,
+        "video_codec": rendered.video_codec,
+        "pix_fmt": rendered.pix_fmt,
+        "has_audio": rendered.has_audio,
+        "audio_codec": rendered.audio_codec,
+        "size_bytes": rendered.size_bytes,
+        "bit_rate": rendered.bit_rate,
+    }
+    clip_dir = meta_path.parent
+    warnings = [
+        warning for warning in (meta.get("warnings") or []) if "no subtitle text" not in str(warning)
+    ]
+    if brief.subtitles_enabled and not cues:
+        warnings.append("no subtitle text was available; clip rendered without subtitles")
+    meta["warnings"] = warnings
+    meta_path.write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
+    (clip_dir / "caption.txt").write_text(caption.text + "\n", encoding="utf-8")
+
+    report = validate_campaign(settings, brief, brief_path.parent, out_dir)
+    write_reports(out_dir, report)
+    fresh = load_state(out_dir, brief.campaign_id)
+    had_export = entry.get("status") == STATUS_EXPORTED or bool(entry.get("export"))
+    sync_state_with_report(out_dir, fresh, report, brief_path)
+    fresh = load_state(out_dir, brief.campaign_id)
+    invalidated_export = False
+    if had_export:
+        invalidated_export = _invalidate_export(out_dir, brief, fresh)
+    clip_report = next((clip for clip in report.get("clips", []) if clip.get("clip_id") == clip_id), {})
+    valid = bool(clip_report.get("valid"))
+    edited_entry = fresh["clips"][clip_id]
+    edited_entry["status"] = STATUS_VALIDATED if valid else STATUS_DRAFT
+    edited_entry["approval"] = None
+    edited_entry["rejection"] = None
+    edited_entry["export"] = None
+    edited_entry["last_edit"] = {
+        "by": edited_by,
+        "at": now,
+        "exact": exact,
+        "valid": valid,
+        "rerendered": True,
+        "invalidated_export": invalidated_export,
+    }
+    save_state(out_dir, fresh)
+    _refresh_review_page(settings, brief, out_dir, brief_path)
+    return {
+        "out_dir": str(out_dir),
+        "clip_id": clip_id,
+        "caption": caption.to_dict(),
+        "valid": valid,
+        "status": edited_entry["status"],
+        "report": report,
+        "failures": [chk for chk in clip_report.get("checks", []) if chk.get("status") == "fail"],
+        "invalidated_export": invalidated_export,
+    }
 
 
 def _select_publishable(state: dict, clip_ids: list[str] | None, *, allow_published: bool) -> list[str]:
