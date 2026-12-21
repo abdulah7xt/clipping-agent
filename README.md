@@ -1,0 +1,431 @@
+# clipping-agent
+
+A safe, campaign-driven short-form video clipping agent for Instagram Reels.
+
+It reads a YAML/JSON **campaign brief**, uses **only locally supplied, explicitly
+authorized footage**, selects and renders clips with FFmpeg, generates captions
+(local LLM with a deterministic fallback), burns in captions and overlays the
+campaign logo, **validates every campaign rule before a clip can be approved**,
+and then either builds a ready-to-post **draft export package** (default) or —
+only when explicitly enabled, configured and verified — publishes approved clips
+through the official Instagram Graph API.
+
+Nothing is ever published automatically. With publishing disabled (the default)
+`publish` simply produces the draft export.
+
+---
+
+## Safety model
+
+- **Authorized footage only.** Footage must live inside the brief's
+  `footage.allowed_dirs`, and `footage.authorization.confirmed` must be `true`.
+  Every ingested asset is recorded with its SHA-256; validation fails if the
+  source file later changes, disappears, or sits outside the allowed folders.
+- **Explicit per-clip approval.** `run` never approves anything. `approve` only
+  accepts clips that passed validation, and approval is recorded per clip.
+- **Draft/export by default.** `PUBLISH_ENABLED=false` (default) plus missing
+  credentials or a non-HTTPS media host means `publish` falls back to the export
+  package. Nothing in that package has been posted.
+- **Publishing is opt-in and verified.** Real publishing needs
+  `PUBLISH_ENABLED=true`, `IG_ACCESS_TOKEN`, `IG_USER_ID`, and a public HTTPS
+  `IG_MEDIA_BASE_URL`. `ig-selftest` verifies the token belongs to the expected
+  account before anything is posted. Tokens are only sent in the
+  `Authorization: Bearer` header, never stored in state/log/report files, and
+  are redacted (`***`) from errors and logs.
+- **Duplicate guard.** `publish_log.json` and the per-clip `published` status
+  prevent a clip from being posted twice.
+- **No platform-restriction bypasses.** Caption hashtags are capped at 30,
+  captions at 2200 characters, and the required elements are enforced.
+- **Honest verification scope.** Logo/subtitle validation is based on the
+  renderer's own record of what it applied plus probing the output file. It is
+  not a pixel-level OCR check — always eyeball a clip before approving.
+
+---
+
+## Requirements
+
+- Python 3.12+ (tested on 3.12.10)
+- FFmpeg and ffprobe with `libx264` and `libass` (tested with FFmpeg 9.1 on
+  Windows and FFmpeg 7.1.6 inside Docker)
+- Optional: a local OpenAI-compatible LLM endpoint (the existing `ai-gateway`)
+  and/or local Ollama for generated captions. Without either, deterministic
+  caption templates are used.
+- Optional: Docker Desktop with Compose for the containerised workflow
+
+---
+
+## Quick start (Windows PowerShell)
+
+```powershell
+cd C:\Users\HP\clipping-agent
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt -r requirements-dev.txt
+
+# Optional configuration: copy the template, then edit.
+# Never commit .env. Defaults work out of the box for the demo.
+Copy-Item .env.example .env
+
+# 1. Check configuration, FFmpeg and publishing readiness
+.\.venv\Scripts\python.exe -m clipagent doctor
+
+# 2. Inspect the example brief
+.\.venv\Scripts\python.exe -m clipagent brief show campaigns\example.yaml
+
+# 3. Generate synthetic test footage + logo (local FFmpeg, no downloads)
+.\.venv\Scripts\python.exe -m clipagent make-demo-footage campaigns\example.yaml
+
+# 4. Select, caption, render and validate clips (never publishes)
+.\.venv\Scripts\python.exe -m clipagent run campaigns\example.yaml
+
+# 5. Review the report and rendered clips, then approve explicitly
+.\.venv\Scripts\python.exe -m clipagent status campaigns\example.yaml
+.\.venv\Scripts\python.exe -m clipagent approve campaigns\example.yaml --clip clip-01 --by "Your Name"
+#    or approve every validated clip: --all
+
+# 6. Build the draft export package (always safe, never posts)
+.\.venv\Scripts\python.exe -m clipagent export campaigns\example.yaml
+
+# 7. Publish path. With default config this falls back to the export package.
+.\.venv\Scripts\python.exe -m clipagent publish campaigns\example.yaml
+```
+
+### FFmpeg on Windows without a system install
+
+`doctor` looks for `FFMPEG_BIN` / `FFPROBE_BIN`, then `ffmpeg` on `PATH`, then a
+project-local copy under `tools/ffmpeg/**/bin/`. A portable FFmpeg 9.1 build is
+already extracted at
+`tools\ffmpeg\ffmpeg-9.1-full_build\bin\{ffmpeg,ffprobe}.exe` and is found
+automatically. `tools/` is git-ignored.
+
+To install it elsewhere, either add FFmpeg to `PATH` or set `FFMPEG_BIN` and
+`FFPROBE_BIN` in `.env`.
+
+---
+
+## Commands
+
+All commands are `python -m clipagent <command>`.
+
+| Command | Purpose |
+| --- | --- |
+| `doctor` | Print resolved config (secrets hidden), FFmpeg versions, caption backends and publishing readiness with a checklist of missing prerequisites. |
+| `brief show <brief> [--json]` | Parse and validate a brief; show mandatory phrases, hashtags, mentions, logo, footage authorization, audience, resolution. |
+| `make-demo-footage <brief> [--seconds 36] [--force]` | Generate synthetic testsrc footage into the brief's footage folder and a demo logo. |
+| `ingest <brief>` | Authorize and register footage; writes `ingest_manifest.json`; rejects unauthorized/outside files. |
+| `run <brief> [--clips N] [--no-llm] [--json]` | Full pipeline: ingest → probe → scene-select windows → render (crop to target ratio, subtitles, logo) → caption → write `clip.json` → validate → write reports/state. Exit 0 only if validation passes. `--no-llm` forces templates. |
+| `validate <brief> [--json]` | Re-run all checks against the existing renders and update `state.json` (an approved clip that now fails is downgraded to `draft`). Exit 1 if invalid. |
+| `status <brief> [--json]` | Show per-clip workflow status, approvals and export info. |
+| `approve <brief> (--clip ID ... \| --all) [--by NAME]` | Explicitly approve validated clips. Refuses invalid clips and prints the failing checks with fixes. |
+| `export <brief> [--clip ID ...]` | Build `out/<campaign>/export/` and `out/<campaign>/<campaign>-export.zip` from approved clips. |
+| `publish <brief> [--clip ID ...] [--dry-run]` | Publish approved clips via the Instagram Graph API when fully configured; otherwise (or with `--dry-run`) export instead. |
+| `ig-selftest` | Verify `IG_ACCESS_TOKEN` belongs to `IG_EXPECTED_USERNAME` and `IG_USER_ID` via `GET /me`. Never posts. |
+
+Exit codes: `0` success, `1` validation/workflow/config error, `2` usage error.
+
+---
+
+## Campaign brief reference
+
+See `campaigns/example.yaml` for a complete annotated example.
+
+```yaml
+campaign_id: demo-launch            # also the output folder name
+title: "Demo Launch"
+description: "..."
+
+mandatory_phrases: ["Built for creators"]   # must appear verbatim in every caption
+hashtags: ["#DemoLaunch", "#ClipAgent"]     # appended deterministically (max 30 total)
+mentions: ["@demo_brand"]                   # appended deterministically
+
+logo:
+  required: true
+  asset: assets/logo.png            # relative to the brief folder
+  position: bottom-right            # top-left | top-right | bottom-left | bottom-right
+  width_fraction: 0.18
+  opacity: 0.9
+
+footage:
+  allowed_dirs: [footage]           # ONLY files under these folders are used
+  assets: []                        # optional explicit file list
+  authorization:
+    confirmed: true                 # required gate; false/omitted => nothing ingested
+    rights_holder: "..."
+    note: "..."
+
+audience:
+  geographies: ["US", "CA"]
+  demographics: ["18-34"]
+  languages: ["en"]
+
+aspect_ratio: "9:16"                # 9:16 (1080x1920) | 1:1 (1080x1080) | 4:5 (1080x1350) | 16:9 (1920x1080)
+duration: {min: 5, max: 12}         # seconds per clip
+selection: {clip_count: 2, scene_threshold: 0.3, min_gap_seconds: 0}
+subtitles_enabled: true
+export:
+  fps: 30
+  crf: 26
+  preset: veryfast
+  audio_bitrate: "128k"
+  # width/height override the aspect-ratio preset resolution
+caption:
+  max_length: 400                   # capped at 2200
+  tone: "clear, upbeat and concise"
+  templates: ["{title} — {phrase}"]
+```
+
+### Using your own authorized footage
+
+1. Create `campaigns/<name>/brief.yaml` and put **only authorized** videos under
+   a folder listed in `footage.allowed_dirs` (e.g. `campaigns/<name>/footage/`).
+2. Set `footage.authorization.confirmed: true` and record the rights holder.
+3. Optionally place a logo at the `logo.asset` path.
+4. Optionally provide `<video-name>.srt` sidecars next to source videos; cues
+   falling inside a selected window are shifted and burned in. Without an SRT,
+   cues are generated from the caption body text across the clip duration.
+5. Run `doctor`, `brief show`, `run`, review the report and exported package.
+
+### Captions
+
+`run` tries backends in order:
+
+1. **Gateway** — `LLM_BASE_URL` (default `http://127.0.0.1:4000/v1`, model
+   `free-chat`); sends `LLM_API_KEY` if set.
+2. **Ollama** — `OLLAMA_BASE_URL` (default `http://127.0.0.1:11434/v1`, model
+   `qwen2.5:0.5b`).
+3. **Deterministic templates** — `caption.templates` from the brief, or
+   `{title} — {phrase}`.
+
+After any backend, the agent post-processes the caption: strips model-invented
+hashtags/mentions, enforces mandatory phrases, appends brief hashtags and
+mentions, trims to `min(caption.max_length, 2200)`, caps hashtags at 30, and
+records warnings in `clip.json` (and `validation_report.json`). Fallback
+reasons such as `gateway: unavailable` are stored in `caption.warnings`.
+
+---
+
+## Configuration (environment variables / `.env`)
+
+Copy `.env.example` to `.env`. Existing environment variables take precedence.
+Secrets are never printed by `doctor` or included in state/reports/logs.
+
+| Variable | Default | Notes |
+| --- | --- | --- |
+| `CLIPAGENT_DATA_DIR` | `data` | Runtime data (logs, state dir). |
+| `CLIPAGENT_OUT_DIR` | `out` | Campaign outputs (`<out>/<campaign_id>/`). |
+| `CLIPAGENT_CAMPAIGNS_DIR` | `campaigns` | Demo-footage helper / container mount. |
+| `FFMPEG_BIN`, `FFPROBE_BIN` | auto-discovered | Explicit binaries; otherwise PATH or `tools/ffmpeg`. |
+| `LOG_LEVEL` | `INFO` | Structured JSON logs are written to `data/logs/clipagent.log`. |
+| `LLM_BASE_URL`, `LLM_MODEL`, `LLM_API_KEY`, `LLM_TIMEOUT` | gateway, `free-chat`, empty, `60` | Primary caption backend. |
+| `OLLAMA_BASE_URL`, `OLLAMA_MODEL` | `http://127.0.0.1:11434/v1`, `qwen2.5:0.5b` | Fallback caption backend. |
+| `PUBLISH_ENABLED` | `false` | Must be exactly `true` to publish. |
+| `IG_ACCESS_TOKEN` | empty | Instagram user access token. |
+| `IG_USER_ID` | empty | Instagram business/user id. |
+| `IG_EXPECTED_USERNAME` | `alligatr421` | Account the token must belong to. |
+| `IG_GRAPH_BASE` | `https://graph.instagram.com` | Graph API host. |
+| `IG_API_VERSION` | `v27.0` | Graph API version. |
+| `IG_MEDIA_BASE_URL` | empty | Public **https** base URL serving `<clip_id>.mp4`. |
+| `IG_POLL_TIMEOUT` | `120` | Seconds to wait for a media container to finish processing. |
+| `IG_POLL_INTERVAL` | `3` | Seconds between container status polls. |
+
+---
+
+## Workflow statuses
+
+```
+draft -> validated -> approved -> exported -> published
+                          \-> publish_failed (approval kept; retry allowed)
+```
+
+- `run` resets the campaign's state (approvals are cleared) and deletes
+  previously rendered `clips/` and `export/` before rendering fresh clips.
+  Published history is sticky.
+- `validate` preserves approvals only when clips still pass; a failing clip is
+  reset to `draft` and must be fixed, re-run and re-approved.
+- `approve` refuses clips that are not `validated` and prints each failing check
+  with its fix.
+- `export` and `publish` only accept `approved` / `exported` (and
+  `publish_failed` for publish retries).
+- `publish` with no credentials, `PUBLISH_ENABLED=false`, missing HTTPS URL or
+  `--dry-run` produces the draft export instead and exits 0.
+- A failed real publish marks the clip `publish_failed`, records the redacted
+  error, and allows retry via `publish`.
+
+---
+
+## Validation checks
+
+For every clip (each failure includes an actionable `fix` in the JSON/Markdown
+reports):
+
+- **Media:** `media.file`, `media.probe`, `media.dimensions` (matches brief
+  resolution), `media.duration` (within brief `duration.min`/`max`),
+  `media.codec` (H.264/yuv420p), `media.fps` (within 0.5 of `export.fps`),
+  `media.audio_track`, `media.file_size`.
+- **Provenance:** `provenance.authorization` (brief authorization confirmed),
+  `provenance.source_file` (inside `allowed_dirs` and SHA-256 matches ingest
+  record), `provenance.window` (valid, non-zero source window).
+- **Branding/subtitles:** `branding.logo`, `subtitles.burned` (based on render
+  metadata recorded in `clip.json`).
+- **Caption:** `caption.present`, `caption.length`, `caption.hashtag_count`
+  (max 30), `caption.mandatory_phrases`, `caption.required_hashtags`,
+  `caption.required_mentions`.
+- **Campaign-level:** `campaign.clips` (all expected clips present and valid),
+  `campaign.ingest_manifest`.
+
+Reports are written to `out/<campaign_id>/validation_report.json` and
+`validation_report.md`.
+
+---
+
+## Outputs
+
+```
+out/<campaign_id>/
+  ingest_manifest.json       authorized footage + hashes
+  selection.json             chosen source windows + scores
+  clips/clip-01/
+    clip.mp4                 final rendered clip
+    captions.ass             subtitle file used for burn-in
+    caption.txt              caption including hashtags/mentions
+    clip.json                source, render, media, caption, validation metadata
+  state.json                 per-clip workflow status, approvals, exports, publish ids
+  validation_report.json/.md
+  export/                    draft package from approved clips
+    README.txt               manual posting checklist
+    clip-01/{clip.mp4,caption.txt,metadata.json}
+    validation_report.md/.json
+  <campaign>-export.zip      zipped export package
+  publish_log.json           only created after a real successful publish
+```
+
+---
+
+## Enabling real Instagram publishing
+
+Publishing is **off by default**. To enable it you need all of the following:
+
+1. An Instagram professional account with an access token that has publishing
+   permission for the target account (`instagram_content_publish` /
+   `instagram_business_content_publish` as applicable).
+2. A public HTTPS host for the video files. The agent sends
+   `video_url = <IG_MEDIA_BASE_URL>/<clip_id>.mp4`, e.g. with base
+   `https://cdn.example.com/clips` it expects
+   `https://cdn.example.com/clips/clip-01.mp4`. The export package stores clips
+   as `<clip_id>/clip.mp4`, so upload/rename each approved clip to
+   `<clip_id>.mp4` at that base URL before publishing. The URL must be publicly
+   reachable by Instagram during processing.
+3. Configure `.env`:
+
+   ```dotenv
+   PUBLISH_ENABLED=true
+   IG_ACCESS_TOKEN=...            # never commit or share; not echoed by the CLI
+   IG_USER_ID=...
+   IG_EXPECTED_USERNAME=alligatr421
+   IG_MEDIA_BASE_URL=https://your-host.example/clips
+   ```
+
+4. Verify the token/account without posting:
+
+   ```powershell
+   .\.venv\Scripts\python.exe -m clipagent doctor
+   .\.venv\Scripts\python.exe -m clipagent ig-selftest
+   ```
+
+   `ig-selftest` calls `GET https://graph.instagram.com/v27.0/me?fields=id,username`
+   and passes only if the username and id match the expected values.
+
+5. Approve explicitly, upload the clips, then publish:
+
+   ```powershell
+   .\.venv\Scripts\python.exe -m clipagent approve campaigns\example.yaml --clip clip-01 --by "Your Name"
+   .\.venv\Scripts\python.exe -m clipagent publish campaigns\example.yaml --dry-run   # optional: preview export
+   .\.venv\Scripts\python.exe -m clipagent publish campaigns\example.yaml
+   ```
+
+Publishing flow per approved clip: `POST /<ig_user_id>/media` with
+`media_type=REELS`, `video_url` and `caption` → poll `GET /<container_id>?fields=status_code`
+until `FINISHED` → `POST /<ig_user_id>/media_publish` with `creation_id`. On
+success the clip becomes `published`, its `media_id` is saved in `state.json`
+and `publish_log.json`, and repeat runs skip it.
+
+**Retrying / resetting:** a failed clip is marked `publish_failed` with the
+redacted error and its approval intact; fix the cause and run `publish` again.
+If you intentionally want to reset duplicate history, delete
+`out/<campaign_id>/publish_log.json` (only do this if you removed the post on
+Instagram; the duplicate guard is deliberate).
+
+**Security notes:** tokens are only sent in the `Authorization` header (never in
+query strings/bodies), are redacted from error messages and logs, and are never
+written to `state.json`, `publish_log.json`, reports or exports.
+
+---
+
+## Docker
+
+A single-service Compose setup is included. The image is `python:3.12-slim`
+with FFmpeg and Liberation fonts (Arial alias used for subtitle styling),
+running as a non-root user with no exposed ports.
+
+```powershell
+cd C:\Users\HP\clipping-agent
+docker compose build
+docker compose run --rm clip-agent doctor
+docker compose run --rm clip-agent run campaigns/example.yaml --no-llm
+docker compose run --rm clip-agent approve campaigns/example.yaml --all --by docker
+docker compose run --rm clip-agent publish campaigns/example.yaml
+```
+
+- `campaigns/`, `out/`, and `data/` are bind-mounted into the container, so
+  rendered clips/exports appear on the host.
+- `.env` is optional (loaded via `env_file` when present) and never baked into
+  the image.
+- Inside the container `127.0.0.1` is the container itself. To use captions
+  from a host LLM, either use `--no-llm` or point the endpoints at the host
+  (e.g. `LLM_BASE_URL=http://host.docker.internal:4000/v1`,
+  `OLLAMA_BASE_URL=http://host.docker.internal:11434/v1`); if unreachable the
+  agent automatically falls back to deterministic templates.
+
+Host-side Docker Compose was used for verification; inside the container the
+bundled FFmpeg 7.1.6 and fonts are used.
+
+---
+
+## Tests
+
+```powershell
+cd C:\Users\HP\clipping-agent
+.\.venv\Scripts\python.exe -m pytest
+```
+
+The suite (110 tests) covers config, logging/redaction, brief parsing, media
+probing/synthetic generation, footage authorization, scene selection,
+subtitles, rendering, caption backends/fallbacks/requirement enforcement,
+validation rules and reports, Instagram API behavior with a fake HTTP session
+(token handling, polling, errors, scrubbing), workflow gating/state/export/
+duplicate guard, and CLI end-to-end runs. Tests generate synthetic footage
+locally and use temporary output directories; they never call real APIs.
+
+---
+
+## Known limitations
+
+- **Verification depth:** logo and subtitle checks rely on the renderer's
+  metadata plus ffprobe output of the encoded file, not visual/OCR inspection.
+  Review clips (or inspect exported `clip.mp4`) before approving.
+- **No speech-to-text:** subtitles come from an optional author-supplied
+  `<footage>.srt` sidecar (shifted to each clip window) or from caption body
+  text spread across the clip duration. Audio is not transcribed.
+- **Small local models:** `qwen2.5:0.5b` can produce generic copy; the agent
+  constrains structure (no model-generated hashtags/mentions) but human review
+  of caption wording before approval is recommended.
+- **Fixed resolution:** the brief's resolution (or `export.width/height`) is
+  authoritative; clips are rendered at that exact size and validation enforces
+  it. There is no CLI preview-resolution override.
+- **Rerun semantics:** approval is per clip and per run; re-running the pipeline
+  resets approvals and requires re-approval.
+- **Publishing untested against live Instagram:** the publisher was verified
+  with mocked HTTP responses and against the API behavior expected from the
+  Graph API; live end-to-end publishing requires your own token, account and
+  HTTPS host (not available in this environment).
+- **Windows console encoding:** CLI output is ASCII-only and tolerates legacy
+  code pages; report/export files are UTF-8.

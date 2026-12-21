@@ -20,3 +20,9 @@ __pycache__/
 data/
 out/
 *.log
+
+# Generated demo media and user footage stay out of Git unless you choose otherwise
+/campaigns/footage/
+/campaigns/assets/
+/campaigns/*/footage/
+/campaigns/*/assets/

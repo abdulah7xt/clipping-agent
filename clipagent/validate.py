@@ -1,0 +1,553 @@
+"""Campaign validation engine and JSON/Markdown reports.
+
+Every check returns a pass/fail/warn status plus, on failure, a concrete fix.
+Validation is independent of caption generation and rendering: it re-probes
+the rendered file and re-hashes the source footage from disk.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from .brief import CampaignBrief
+from .captions import HASHTAG_RE, MAX_INSTAGRAM_HASHTAGS, contains_phrase
+from .config import Settings
+from .media import MediaError, MediaInfo, probe
+from .util import utc_now
+
+DURATION_TOLERANCE = 0.25
+FPS_TOLERANCE = 0.5
+MIN_VIDEO_BYTES = 1024
+REQUIRED_VIDEO_CODEC = "h264"
+REQUIRED_PIX_FMT = "yuv420p"
+CAPTION_HARD_LIMIT = 2200
+
+
+@dataclass
+class Check:
+    id: str
+    status: str  # "pass" | "fail" | "warn"
+    message: str
+    fix: str = ""
+    details: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict:
+        payload: dict[str, Any] = {"id": self.id, "status": self.status, "message": self.message}
+        if self.fix:
+            payload["fix"] = self.fix
+        if self.details:
+            payload["details"] = self.details
+        return payload
+
+
+class _Checks:
+    def __init__(self) -> None:
+        self.items: list[Check] = []
+
+    def add(self, check_id: str, ok: bool, message: str, *, fix: str = "", warn: bool = False, details: dict | None = None) -> None:
+        if ok:
+            self.items.append(Check(check_id, "pass", message, details=details or {}))
+        else:
+            self.items.append(Check(check_id, "warn" if warn else "fail", message, fix=fix, details=details or {}))
+
+
+def _sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _inside_allowed_roots(source: Path, brief: CampaignBrief, campaign_dir: Path) -> bool:
+    resolved = source.resolve()
+    for raw in brief.footage.allowed_dirs:
+        low = raw.strip().lower()
+        if low.startswith(("http://", "https://", "ftp://", "rtmp://", "s3://", "gs://")):
+            continue
+        root = Path(raw)
+        root = (root if root.is_absolute() else campaign_dir / root).resolve()
+        if resolved == root or root in resolved.parents:
+            return True
+    return False
+
+
+def _find_hashtags(text: str) -> list[str]:
+    return [tag for tag in HASHTAG_RE.findall(text or "")]
+
+
+def validate_clip(
+    settings: Settings,
+    brief: CampaignBrief,
+    campaign_dir: Path,
+    out_dir: Path,
+    meta: dict,
+) -> dict:
+    c = _Checks()
+    clip_id = str(meta.get("clip_id") or "unknown")
+    render = meta.get("render") or {}
+    source = meta.get("source") or {}
+    caption = meta.get("caption") or {}
+    target_w, target_h = brief.resolved_dimensions()
+
+    # --- rendered media -------------------------------------------------
+    media_rel = str((meta.get("media") or {}).get("path") or f"clips/{clip_id}/clip.mp4")
+    media_path = (out_dir / media_rel).resolve()
+    file_ok = media_path.is_file() and media_path.stat().st_size > 0
+    c.add(
+        "media.file",
+        file_ok,
+        f"Rendered file found ({media_rel})." if file_ok else f"Rendered file is missing or empty: {media_rel}.",
+        fix=f"Re-render this clip: python -m clipagent run <brief> (expected output {media_rel}).",
+        details={"path": media_rel},
+    )
+
+    info: MediaInfo | None = None
+    if file_ok:
+        try:
+            info = probe(settings, media_path)
+            c.add("media.probe", True, f"ffprobe read the file ({info.width}x{info.height}, {info.duration:g}s, {info.video_codec}).")
+        except MediaError as exc:
+            c.add("media.probe", False, f"ffprobe could not read the rendered file: {exc}",
+                  fix="Re-render this clip; the current file is unreadable or not a valid video.")
+    else:
+        c.add("media.probe", False, "Cannot probe a missing rendered file.", fix="Re-render this clip first.")
+
+    if info is not None:
+        dims_ok = info.width == target_w and info.height == target_h
+        c.add(
+            "media.dimensions",
+            dims_ok,
+            f"Resolution {info.width}x{info.height} matches the campaign target {target_w}x{target_h} ({brief.aspect_ratio})."
+            if dims_ok
+            else f"Resolution is {info.width}x{info.height}, expected {target_w}x{target_h} ({brief.aspect_ratio}).",
+            fix=f"Re-render with export dimensions {target_w}x{target_h} (check aspect_ratio and export.width/height in the brief).",
+            details={"actual": f"{info.width}x{info.height}", "expected": f"{target_w}x{target_h}"},
+        )
+
+        low, high = brief.duration.min_seconds, brief.duration.max_seconds
+        dur_ok = (low - DURATION_TOLERANCE) <= info.duration <= (high + DURATION_TOLERANCE)
+        c.add(
+            "media.duration",
+            dur_ok,
+            f"Duration {info.duration:g}s is within {low:g}-{high:g}s." if dur_ok
+            else f"Duration {info.duration:g}s is outside the allowed {low:g}-{high:g}s window (tolerance {DURATION_TOLERANCE}s).",
+            fix=f"Choose a clip window between {low:g}s and {high:g}s (duration.min/duration.max in the brief) and re-render.",
+            details={"duration": info.duration, "min": low, "max": high},
+        )
+
+        codec_ok = info.video_codec == REQUIRED_VIDEO_CODEC and info.pix_fmt == REQUIRED_PIX_FMT
+        c.add(
+            "media.codec",
+            codec_ok,
+            f"Video codec {info.video_codec}/{info.pix_fmt or 'unknown'} is export-compatible." if codec_ok
+            else f"Video codec is {info.video_codec or 'unknown'}/{info.pix_fmt or 'unknown'}, expected {REQUIRED_VIDEO_CODEC}/{REQUIRED_PIX_FMT}.",
+            fix="Re-render with the built-in H.264/yuv420p export settings (do not replace clip.mp4 with an arbitrary encode).",
+        )
+
+        fps_ok = abs(info.fps - brief.export.fps) <= FPS_TOLERANCE
+        c.add(
+            "media.fps",
+            fps_ok,
+            f"Frame rate {info.fps:g} fps matches the target {brief.export.fps} fps." if fps_ok
+            else f"Frame rate is {info.fps:g} fps, expected {brief.export.fps} fps.",
+            fix=f"Re-render with export.fps={brief.export.fps}; the render step converts the source frame rate.",
+        )
+
+        c.add(
+            "media.audio_track",
+            info.has_audio,
+            f"Audio track present ({info.audio_codec or 'aac'})." if info.has_audio
+            else "No audio track detected in the rendered clip.",
+            fix="Re-render this clip; the render step adds a silent AAC track when the source has no audio.",
+            warn=True,
+        )
+
+        size_ok = info.size_bytes >= MIN_VIDEO_BYTES
+        c.add(
+            "media.file_size",
+            size_ok,
+            f"File size {info.size_bytes} bytes is plausible." if size_ok
+            else f"File size {info.size_bytes} bytes looks truncated or empty.",
+            fix="Re-render this clip; check the ffmpeg log for errors or disk space.",
+        )
+
+    # --- footage provenance --------------------------------------------
+    auth_ok = brief.footage.authorization.is_authorized()
+    c.add(
+        "provenance.authorization",
+        auth_ok,
+        f"Footage authorization confirmed by: {brief.footage.authorization.rights_holder}."
+        if auth_ok
+        else "Footage authorization is not confirmed in the brief.",
+        fix="Set footage.authorization.confirmed: true and footage.authorization.rights_holder in the brief.",
+    )
+
+    src_path_raw = str(source.get("path") or "")
+    src_path = Path(src_path_raw) if src_path_raw else None
+    src_exists = bool(src_path and src_path.is_file())
+    if not src_exists:
+        c.add(
+            "provenance.source_file",
+            False,
+            f"Source footage is missing: {src_path_raw or '(not recorded)'}.",
+            fix="Restore the authorized source footage at its original path, or re-run ingest/run with available footage.",
+        )
+    else:
+        expected_sha = str(source.get("sha256") or "")
+        actual_sha = _sha256(src_path)  # type: ignore[arg-type]
+        hash_ok = bool(expected_sha) and actual_sha == expected_sha
+        in_roots = _inside_allowed_roots(src_path, brief, campaign_dir)  # type: ignore[arg-type]
+        source_ok = hash_ok and in_roots
+        if source_ok:
+            source_message = (
+                f"Source {source.get('campaign_relative', src_path.name)} is inside the allowed footage roots "
+                "and its SHA-256 matches the ingest record."
+            )
+        else:
+            problems = []
+            if not hash_ok:
+                problems.append("Source footage changed since ingestion (SHA-256 mismatch).")
+            if not in_roots:
+                problems.append("Source footage is outside the brief's allowed_dirs.")
+            source_message = " ".join(problems)
+        c.add(
+            "provenance.source_file",
+            source_ok,
+            source_message,
+            fix="Use unmodified footage inside footage.allowed_dirs and re-run run/ingest so provenance is recorded again.",
+            details={"sha256_matches": hash_ok, "inside_allowed_dirs": in_roots},
+        )
+    c.add(
+        "provenance.window",
+        bool(meta.get("source", {}).get("authorized_by")) and float(source.get("end", 0)) > float(source.get("start", 0)),
+        f"Window {float(source.get('start', 0)):g}s-{float(source.get('end', 0)):g}s taken from authorized footage ({source.get('authorized_by', 'unknown')})."
+        if meta.get("source", {}).get("authorized_by")
+        else "The clip does not record which authorization covers its source window.",
+        fix="Re-run the pipeline so the clip records footage.authorization (rights holder and note).",
+    )
+
+    # --- logo -----------------------------------------------------------
+    if not brief.logo.required:
+        c.add("branding.logo", True, "Logo overlay is not required by the brief.")
+    else:
+        logo_applied = bool(render.get("logo_applied"))
+        logo_asset = render.get("logo_asset") or ""
+        logo_ok = logo_applied and bool(logo_asset) and Path(logo_asset).is_file()
+        logo_error = render.get("logo_error")
+        c.add(
+            "branding.logo",
+            logo_ok,
+            f"Logo overlay applied at {render.get('logo_position', brief.logo.position)} from {_display_path(logo_asset, campaign_dir)}."
+            if logo_ok
+            else f"Brief requires the logo, but it was not applied{f': {logo_error}' if logo_error else '.'}",
+            fix=(
+                f"Place the logo file at {brief.logo.asset or 'logo.asset (set logo.asset in the brief)'} "
+                f"(relative to the campaign folder) and re-render; or set logo.required: false if no logo is needed."
+            ),
+            details={"asset": logo_asset, "applied": logo_applied},
+        )
+
+    # --- subtitles ------------------------------------------------------
+    if not brief.subtitles_enabled:
+        c.add("subtitles.burned", True, "Subtitles are disabled by the brief.")
+    else:
+        sub_applied = bool(render.get("subtitles_applied"))
+        cue_count = int(render.get("subtitle_cues") or 0)
+        c.add(
+            "subtitles.burned",
+            sub_applied and cue_count >= 1,
+            f"Subtitles burned in ({cue_count} cue(s), source: {render.get('subtitle_source', 'caption')})."
+            if sub_applied and cue_count >= 1
+            else "Brief requires subtitles, but none were burned into the video.",
+            fix="Provide non-empty caption text or a sidecar .srt next to the footage and re-render (or set subtitles_enabled: false).",
+        )
+
+    # --- caption --------------------------------------------------------
+    cap_text = str(caption.get("text") or "")
+    cap_present = bool(cap_text.strip())
+    c.add(
+        "caption.present",
+        cap_present,
+        f"Caption present ({len(cap_text)} characters, source: {caption.get('source', 'unknown')})."
+        if cap_present
+        else "Caption text is missing.",
+        fix="Generate a caption (run the pipeline) or add one to the clip metadata and re-run validate.",
+    )
+
+    max_len = min(brief.caption.max_length, CAPTION_HARD_LIMIT)
+    len_ok = cap_present and len(cap_text) <= max_len
+    c.add(
+        "caption.length",
+        len_ok,
+        f"Caption length {len(cap_text)} is within the {max_len}-character limit."
+        if len_ok
+        else f"Caption length {len(cap_text)} exceeds the {max_len}-character limit.",
+        fix=f"Shorten the caption to at most {max_len} characters (body + mentions + hashtags) and re-run validate.",
+        details={"length": len(cap_text), "limit": max_len},
+    )
+
+    tags = _find_hashtags(cap_text)
+    tag_count_ok = len(tags) <= MAX_INSTAGRAM_HASHTAGS
+    c.add(
+        "caption.hashtag_count",
+        tag_count_ok,
+        f"Caption uses {len(tags)} hashtag(s) (Instagram allows up to {MAX_INSTAGRAM_HASHTAGS})."
+        if tag_count_ok
+        else f"Caption uses {len(tags)} hashtags, above Instagram's limit of {MAX_INSTAGRAM_HASHTAGS}.",
+        fix=f"Remove {len(tags) - MAX_INSTAGRAM_HASHTAGS} hashtag(s) so at most {MAX_INSTAGRAM_HASHTAGS} remain, then re-run validate.",
+    )
+
+    missing_phrases = [p for p in brief.mandatory_phrases if not contains_phrase(cap_text, p)]
+    phrases_ok = not missing_phrases
+    c.add(
+        "caption.mandatory_phrases",
+        phrases_ok,
+        "All mandatory phrases are present in the caption."
+        if phrases_ok
+        else "Missing mandatory phrase(s): " + "; ".join(f'"{p}"' for p in missing_phrases) + ".",
+        fix=(
+            "Add the exact phrase(s) verbatim to the caption: "
+            + "; ".join(f'"{p}"' for p in missing_phrases)
+            + ". Then re-run: python -m clipagent validate <brief>"
+        ),
+        details={"missing": missing_phrases, "required": list(brief.mandatory_phrases)},
+    )
+
+    cap_folded = cap_text.casefold()
+    missing_hashtags = [t for t in brief.hashtags if t.casefold() not in cap_folded]
+    tags_ok = not missing_hashtags
+    c.add(
+        "caption.required_hashtags",
+        tags_ok,
+        "All required hashtags are present." if tags_ok else "Missing required hashtag(s): " + " ".join(missing_hashtags) + ".",
+        fix="Append the missing hashtag(s) to the caption: " + " ".join(missing_hashtags) + ". Then re-run validate.",
+        details={"missing": missing_hashtags, "required": list(brief.hashtags)},
+    )
+
+    missing_mentions = [m for m in brief.mentions if m.casefold() not in cap_folded]
+    mentions_ok = not missing_mentions
+    c.add(
+        "caption.required_mentions",
+        mentions_ok,
+        "All required account mentions are present." if mentions_ok else "Missing required mention(s): " + " ".join(missing_mentions) + ".",
+        fix="Append the missing mention(s) to the caption: " + " ".join(missing_mentions) + ". Then re-run validate.",
+        details={"missing": missing_mentions, "required": list(brief.mentions)},
+    )
+
+    failures = [item for item in c.items if item.status == "fail"]
+    return {
+        "clip_id": clip_id,
+        "valid": not failures,
+        "checks": [item.to_dict() for item in c.items],
+    }
+
+
+def _display_path(path: str, base: Path) -> str:
+    if not path:
+        return "(none)"
+    try:
+        return str(Path(path).resolve().relative_to(base.resolve()))
+    except ValueError:
+        return path
+
+
+def validate_global(
+    brief: CampaignBrief,
+    campaign_dir: Path,
+    out_dir: Path,
+    clip_results: list[dict],
+) -> list[Check]:
+    checks = _Checks()
+    checks.add(
+        "campaign.clips",
+        bool(clip_results),
+        f"{len(clip_results)} clip(s) available for evaluation." if clip_results else "No rendered clips found for this campaign.",
+        fix="Run the pipeline first: python -m clipagent run <brief>.",
+    )
+    manifest_path = out_dir / "ingest_manifest.json"
+    manifest_ok = manifest_path.is_file()
+    manifest_errors: list[str] = []
+    if manifest_ok:
+        try:
+            data = json.loads(manifest_path.read_text(encoding="utf-8"))
+            manifest_errors = list(data.get("errors") or [])
+            if not data.get("assets"):
+                manifest_errors.append("no authorized assets recorded")
+        except (OSError, json.JSONDecodeError) as exc:
+            manifest_errors.append(f"unreadable ingest manifest: {exc}")
+    checks.add(
+        "campaign.ingest_manifest",
+        manifest_ok and not manifest_errors,
+        "Ingest manifest present with authorized footage." if (manifest_ok and not manifest_errors)
+        else (
+            "Ingest manifest is missing." if not manifest_ok
+            else "Ingest manifest reports problems: " + "; ".join(manifest_errors)
+        ),
+        fix="Confirm footage.authorization in the brief and run: python -m clipagent ingest <brief>.",
+    )
+    return checks.items
+
+
+def validate_campaign(
+    settings: Settings,
+    brief: CampaignBrief,
+    campaign_dir: Path,
+    out_dir: Path,
+    *,
+    clip_metas: list[dict] | None = None,
+) -> dict:
+    """Validate every clip (or the provided metadata list) and return a report dict."""
+    campaign_dir = Path(campaign_dir).resolve()
+    out_dir = Path(out_dir).resolve()
+    if clip_metas is None:
+        clip_metas = load_clip_metas(out_dir)
+
+    clip_results: list[dict] = []
+    for meta in clip_metas:
+        if "_load_error" in meta:
+            clip_results.append(
+                {
+                    "clip_id": meta.get("clip_id", "unknown"),
+                    "valid": False,
+                    "checks": [
+                        Check(
+                            "clip.metadata",
+                            "fail",
+                            f"Could not read clip metadata: {meta['_load_error']}",
+                            fix="Re-render the campaign to regenerate clips/<clip_id>/clip.json.",
+                        ).to_dict()
+                    ],
+                }
+            )
+        else:
+            clip_results.append(validate_clip(settings, brief, campaign_dir, out_dir, meta))
+
+    globals_ = validate_global(brief, campaign_dir, out_dir, clip_results)
+    all_checks: list[dict] = [check.to_dict() for check in globals_]
+    for clip in clip_results:
+        all_checks.extend(clip["checks"])
+
+    passed = sum(1 for chk in all_checks if chk["status"] == "pass")
+    failed = sum(1 for chk in all_checks if chk["status"] == "fail")
+    warnings = sum(1 for chk in all_checks if chk["status"] == "warn")
+    valid_clips = sum(1 for clip in clip_results if clip["valid"])
+    report = {
+        "campaign_id": brief.campaign_id,
+        "generated_at": utc_now(),
+        "valid": bool(clip_results) and failed == 0 and valid_clips == len(clip_results),
+        "clip_count": len(clip_results),
+        "valid_clips": valid_clips,
+        "summary": {"checks": len(all_checks), "passed": passed, "failed": failed, "warnings": warnings},
+        "brief": brief.public_summary(),
+        "global_checks": [check.to_dict() for check in globals_],
+        "clips": clip_results,
+    }
+    return report
+
+
+def load_clip_metas(out_dir: str | Path) -> list[dict]:
+    clips_dir = Path(out_dir) / "clips"
+    if not clips_dir.is_dir():
+        return []
+    metas: list[dict] = []
+    for clip_dir in sorted(p for p in clips_dir.iterdir() if p.is_dir()):
+        meta_path = clip_dir / "clip.json"
+        if not meta_path.is_file():
+            metas.append({"clip_id": clip_dir.name, "_load_error": "clip.json not found"})
+            continue
+        try:
+            metas.append(json.loads(meta_path.read_text(encoding="utf-8")))
+        except (OSError, json.JSONDecodeError) as exc:
+            metas.append({"clip_id": clip_dir.name, "_load_error": str(exc)})
+    return metas
+
+
+def write_reports(out_dir: str | Path, report: dict) -> tuple[Path, Path]:
+    target = Path(out_dir)
+    target.mkdir(parents=True, exist_ok=True)
+    json_path = target / "validation_report.json"
+    md_path = target / "validation_report.md"
+    json_path.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
+    md_path.write_text(render_markdown(report), encoding="utf-8")
+    return json_path, md_path
+
+
+def render_markdown(report: dict) -> str:
+    brief = report.get("brief", {})
+    summary = report.get("summary", {})
+    status = "PASS" if report.get("valid") else "FAIL"
+    lines: list[str] = [
+        f"# Validation report — {report.get('campaign_id', 'campaign')}",
+        "",
+        f"- **Generated:** {report.get('generated_at', '')}",
+        f"- **Overall result:** **{status}** ({report.get('valid_clips', 0)}/{report.get('clip_count', 0)} clips valid)",
+        f"- **Checks:** {summary.get('passed', 0)} passed, {summary.get('failed', 0)} failed, {summary.get('warnings', 0)} warnings",
+        f"- **Title:** {brief.get('title', '')}",
+        f"- **Format:** {brief.get('aspect_ratio', '')} ({brief.get('resolution', '')}), "
+        f"duration {brief.get('duration_seconds', {}).get('min', '?')}–{brief.get('duration_seconds', {}).get('max', '?')}s",
+    ]
+    audience = brief.get("audience") or {}
+    if audience.get("geographies") or audience.get("demographics"):
+        parts = []
+        if audience.get("geographies"):
+            parts.append("geographies: " + ", ".join(audience["geographies"]))
+        if audience.get("demographics"):
+            parts.append("demographics: " + ", ".join(audience["demographics"]))
+        lines.append("- **Audience:** " + "; ".join(parts))
+    lines.append("")
+
+    global_checks = report.get("global_checks") or []
+    if global_checks:
+        lines.append("## Campaign checks")
+        lines.append("")
+        for chk in global_checks:
+            icon = _icon(chk["status"])
+            lines.append(f"- {icon} `{chk['id']}` — {chk['message']}")
+            if chk.get("fix"):
+                lines.append(f"  - **Fix:** {chk['fix']}")
+        lines.append("")
+
+    for clip in report.get("clips", []):
+        clip_status = "PASS" if clip.get("valid") else "FAIL"
+        lines.append(f"## {clip.get('clip_id', 'clip')} — {clip_status}")
+        lines.append("")
+        checks = clip.get("checks", [])
+        failures = [chk for chk in checks if chk["status"] == "fail"]
+        warnings = [chk for chk in checks if chk["status"] == "warn"]
+        passes = [chk for chk in checks if chk["status"] == "pass"]
+
+        if failures:
+            lines.append("### Failures and fixes")
+            lines.append("")
+            for chk in failures:
+                lines.append(f"- {_icon('fail')} `{chk['id']}` — {chk['message']}")
+                if chk.get("fix"):
+                    lines.append(f"  - **Fix:** {chk['fix']}")
+            lines.append("")
+        if warnings:
+            lines.append("### Warnings")
+            lines.append("")
+            for chk in warnings:
+                lines.append(f"- {_icon('warn')} `{chk['id']}` — {chk['message']}")
+                if chk.get("fix"):
+                    lines.append(f"  - **Fix:** {chk['fix']}")
+            lines.append("")
+        if not failures and not warnings:
+            lines.append("All checks passed — this clip is ready for approval.")
+            lines.append("")
+        if passes:
+            lines.append("### Passed checks")
+            lines.append("")
+            for chk in passes:
+                lines.append(f"- {_icon('pass')} `{chk['id']}` — {chk['message']}")
+            lines.append("")
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def _icon(status: str) -> str:
+    return {"pass": "[PASS]", "fail": "[FAIL]", "warn": "[WARN]"}.get(status, "[?]")

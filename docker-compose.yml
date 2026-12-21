@@ -1,0 +1,17 @@
+services:
+  clip-agent:
+    build: .
+    image: clipping-agent:local
+    # Optional .env (never committed, never baked into the image).
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      CLIPAGENT_DATA_DIR: /app/data
+      CLIPAGENT_OUT_DIR: /app/out
+      CLIPAGENT_CAMPAIGNS_DIR: /app/campaigns
+    volumes:
+      - ./campaigns:/app/campaigns
+      - ./out:/app/out
+      - ./data:/app/data
+    # CLI-only service: no ports, no background daemon, no extra services.

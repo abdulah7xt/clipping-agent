@@ -92,7 +92,9 @@ def select_clips(info: MediaInfo, brief: CampaignBrief, scene_cuts: list[float])
         end = start + target
         inner = [c for c in cuts if start + 0.3 < c < end - 0.3]
         on_cut = any(abs(c - start) <= 0.15 for c in cuts)
-        score = 2.0 * len(inner) + (1.0 if on_cut else 0.0) + (0.5 if start <= 0.05 else 0.0)
+        # Starting on a scene cut avoids clipping mid-action; it outweighs one
+        # extra mid-window cut so selected clips open cleanly.
+        score = 2.0 * len(inner) + (2.5 if on_cut else 0.0) + (0.5 if start <= 0.05 else 0.0)
         parts = []
         parts.append(f"{len(inner)} scene change(s) inside")
         if on_cut:

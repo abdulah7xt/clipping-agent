@@ -25,6 +25,9 @@ class MediaInfo:
     video_codec: str
     has_audio: bool
     size_bytes: int
+    pix_fmt: str = ""
+    audio_codec: str = ""
+    bit_rate: int = 0
 
 
 def run_command(args: list, *, cwd: Path | None = None, timeout: float = 600) -> subprocess.CompletedProcess:
@@ -85,7 +88,8 @@ def probe(settings: Settings, media_path: str | Path) -> MediaInfo:
     video = next((s for s in streams if s.get("codec_type") == "video"), None)
     if video is None:
         raise MediaError(f"{path.name} has no video stream")
-    has_audio = any(s.get("codec_type") == "audio" for s in streams)
+    audio = next((s for s in streams if s.get("codec_type") == "audio"), None)
+    has_audio = audio is not None
 
     fmt = data.get("format", {})
     duration = 0.0
@@ -109,6 +113,9 @@ def probe(settings: Settings, media_path: str | Path) -> MediaInfo:
         video_codec=str(video.get("codec_name") or ""),
         has_audio=has_audio,
         size_bytes=path.stat().st_size,
+        pix_fmt=str(video.get("pix_fmt") or ""),
+        audio_codec=str(audio.get("codec_name") or "") if audio else "",
+        bit_rate=int(fmt.get("bit_rate") or 0) if str(fmt.get("bit_rate") or "").isdigit() else 0,
     )
 
 
