@@ -177,6 +177,7 @@ def _resolve_music(brief: CampaignBrief, campaign_dir: Path) -> tuple[Path | Non
     version = manifest.get("version") if isinstance(manifest, dict) else None
     if (
         not isinstance(manifest, dict)
+        or not isinstance(version, int)
         or isinstance(version, bool)
         or version != MUSIC_MANIFEST_VERSION
         or not isinstance(manifest.get("tracks"), dict)

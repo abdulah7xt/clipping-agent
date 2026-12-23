@@ -138,3 +138,12 @@ def test_selection_is_deterministic_among_eligible_tracks(tmp_path):
     assert first[0] is not None
     assert first[0] == second[0]
     assert first[2]["track"] == second[2]["track"]
+
+
+def test_float_manifest_version_is_rejected(tmp_path):
+    library = _library(tmp_path, version=1.0)
+    _track(library, "a.mp3")
+    _library(tmp_path, {"a.mp3": _permitted()}, version=1.0)
+    path, error, _selection = _auto(tmp_path)
+    assert path is None
+    assert "must be" in error
