@@ -14,6 +14,7 @@ from pathlib import Path
 from .brief import CampaignBrief
 from .config import Settings
 from .evaluation import RATING_FIELDS, validate_sheet
+from .external_eval import load_external_evaluations
 from .util import utc_now
 
 _STATUS_HELP = {
@@ -200,6 +201,31 @@ def _rating_export_section(sheet: dict) -> str:
 """
 
 
+def _external_reports(reports: list[dict]) -> str:
+    """Third-party AI opinions, clearly separate from pipeline diagnostics."""
+    if not reports:
+        return ""
+    blocks: list[str] = []
+    for report in reports:
+        findings = "".join(
+            f"<li>{_e(item.get('timestamp'))}s - {_e(item.get('finding'))} "
+            f"({_e(item.get('severity') or 'info')})</li>"
+            for item in report.get("timestamped_findings") or []
+            if isinstance(item, dict)
+        )
+        blocks.append(
+            f'<section class="external"><h4>Third-party evaluation (opinion) - {_e(report.get("evaluator"))}</h4>'
+            f'<p>Verdict: <strong>{_e(report.get("overall_verdict"))}</strong> '
+            f"&middot; confidence {_e(report.get('confidence'))}</p>"
+            f'<p><strong>Hook:</strong> {_e(report.get("hook_assessment"))}</p>'
+            f'<p><strong>Story/pacing:</strong> {_e(report.get("story_and_pacing"))}</p>'
+            f'<p><strong>Audio/music:</strong> {_e(report.get("audio_and_music"))}</p>'
+            f'<p><strong>Framing:</strong> {_e(report.get("framing"))}</p>'
+            f"<ul>{findings}</ul></section>"
+        )
+    return "".join(blocks)
+
+
 def build_review_html(
     settings: Settings,
     brief: CampaignBrief,
@@ -228,6 +254,7 @@ def build_review_html(
 
     sheet_path = out_path / "evaluation" / "rating-sheet.json"
     sheet = _load_json(sheet_path)
+    external_by_clip = load_external_evaluations(out_path)
     known_clip_ids = set(clips_state) | {
         path.parent.name for path in (out_path / "clips").glob("*/clip.json")
     }
@@ -348,6 +375,7 @@ def build_review_html(
         {restore_html}
       </div>
       {_rating_form(clip_id, sheet_by_clip[clip_id], clip_report) if clip_id in sheet_by_clip else ""}
+      {_external_reports(external_by_clip.get(clip_id) or [])}
     </div>
   </div>
 </article>"""

@@ -19,6 +19,12 @@ from .evaluation import (
     write_evaluation,
     write_rating_submission,
 )
+from .external_eval import (
+    ExternalEvaluationError,
+    load_external_evaluations,
+    save_external_evaluation,
+    validate_external_evaluation,
+)
 from .footage import discover_footage, ingest_manifest, save_manifest
 from .instagram import PublishError, selftest
 from .intake import IntakeError, intake_campaign
@@ -920,6 +926,32 @@ def _cmd_evaluate(settings: Settings, brief: CampaignBrief, args: argparse.Names
     return 0
 
 
+def _cmd_import_evaluation(settings: Settings, brief: CampaignBrief, args: argparse.Namespace) -> int:
+    out_dir = campaign_out_dir(settings, brief.campaign_id)
+    known: dict[str, dict] = {}
+    for clip_json in sorted((out_dir / "clips").glob("*/clip.json")):
+        meta = json.loads(clip_json.read_text(encoding="utf-8"))
+        clip_id = str(meta.get("clip_id") or clip_json.parent.name)
+        media_path = clip_json.parent / "clip.mp4"
+        if not media_path.is_file():
+            continue
+        digest = hashlib.sha256(media_path.read_bytes()).hexdigest()
+        known[clip_id] = {"sha256": digest, "duration": float((meta.get("media") or {}).get("duration") or 0.0)}
+    if not known:
+        raise WorkflowError("No rendered clips found; run the pipeline first.")
+    try:
+        payload = json.loads(Path(args.file).read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise WorkflowError(f"Could not read evaluation report: {exc}") from exc
+    errors = validate_external_evaluation(payload, known_clips=known)
+    if errors:
+        raise WorkflowError("Invalid external evaluation:\n- " + "\n- ".join(errors))
+    path = save_external_evaluation(out_dir, payload)
+    print(f"Imported third-party evaluation: {path}")
+    print("This is an opinion, not ground truth. It did not change approval, quality or publishing state.")
+    return 0
+
+
 def _cmd_record_ratings(settings: Settings, brief: CampaignBrief, args: argparse.Namespace) -> int:
     out_dir = campaign_out_dir(settings, brief.campaign_id)
     sheet_path = out_dir / "evaluation" / "rating-sheet.json"
@@ -1172,6 +1204,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_ratings.add_argument("brief")
     p_ratings.add_argument("--file", required=True, help="Completed rating-sheet JSON")
 
+    p_external = sub.add_parser("import-evaluation", help="Import a third-party AI evaluation report (JSON).")
+    p_external.add_argument("brief")
+    p_external.add_argument("--file", required=True, help="External evaluation JSON")
+
     p_publish = sub.add_parser("publish", help="Publish approved clips via the Instagram API, or export if not configured.")
     p_publish.add_argument("brief")
     p_publish.add_argument("--clip", action="append", default=[], help="Approved clip id to publish (repeatable; default all)")
@@ -1246,6 +1282,9 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "record-ratings":
             brief, _ = _load(args.brief)
             return _cmd_record_ratings(settings, brief, args)
+        if args.command == "import-evaluation":
+            brief, _ = _load(args.brief)
+            return _cmd_import_evaluation(settings, brief, args)
         if args.command == "publish":
             brief, _ = _load(args.brief)
             return _cmd_publish(settings, brief, args)

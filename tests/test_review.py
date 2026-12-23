@@ -183,3 +183,31 @@ def test_review_page_does_not_change_campaign_artifacts(single_rendered_campaign
     after = {str(path): path.read_bytes() for path in paths}
     assert before == after
     assert not (out_dir / "evaluation" / "submissions").exists()
+
+
+def test_review_page_shows_third_party_evaluations(single_rendered_campaign) -> None:
+    from clipagent.external_eval import save_external_evaluation
+
+    settings, brief, _brief_path, out_dir = _ids(single_rendered_campaign)
+    save_external_evaluation(
+        out_dir,
+        {
+            "evaluator": "Retensis",
+            "evaluated_at": "2026-12-23",
+            "clip_id": "clip-01",
+            "clip_sha256": "x",
+            "hook_assessment": "hook does not match",
+            "story_and_pacing": "slow middle",
+            "audio_and_music": "music too loud",
+            "framing": "subject cut off",
+            "timestamped_findings": [{"timestamp": 1.0, "finding": "opening flash", "severity": "minor"}],
+            "suggested_changes": ["shorten the opening"],
+            "confidence": "medium",
+            "overall_verdict": "REVISE",
+        },
+    )
+    html = build_review_html(settings, brief, out_dir)
+    assert "Third-party evaluation (opinion)" in html
+    assert "Retensis" in html
+    assert "opening flash" in html
+    assert "1.0s" in html
