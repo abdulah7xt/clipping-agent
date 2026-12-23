@@ -13,7 +13,7 @@ from pathlib import Path
 
 from .brief import CampaignBrief
 from .config import Settings
-from .evaluation import RATING_FIELDS
+from .evaluation import RATING_FIELDS, validate_sheet
 from .util import utc_now
 
 _STATUS_HELP = {
@@ -73,10 +73,26 @@ def _caption_quality(caption: dict) -> str:
 
 
 RATING_CONTROLS = (
-    ("interest", "Interest", "1 = not interesting, 5 = very interesting"),
-    ("context", "Context", "1 = needs prior context, 5 = understandable on its own"),
-    ("completeness", "Completeness", "1 = cut off, 5 = complete moment"),
-    ("redundancy", "Redundancy", "1 = distinct, 5 = highly redundant (higher is worse)"),
+    (
+        "interest",
+        "Interest",
+        {1: "not interesting", 2: "slightly interesting", 3: "moderately interesting", 4: "interesting", 5: "very interesting"},
+    ),
+    (
+        "context",
+        "Context",
+        {1: "needs prior context", 2: "mostly needs context", 3: "some context needed", 4: "mostly self-contained", 5: "understandable on its own"},
+    ),
+    (
+        "completeness",
+        "Completeness",
+        {1: "cut off", 2: "mostly cut off", 3: "partially complete", 4: "mostly complete", 5: "complete moment"},
+    ),
+    (
+        "redundancy",
+        "Redundancy",
+        {1: "distinct", 2: "mostly distinct", 3: "some overlap", 4: "mostly redundant", 5: "highly redundant (worse)"},
+    ),
 )
 RATING_COMMENT_LIMIT = 500
 
@@ -100,21 +116,15 @@ def _rating_form(clip_id: str, candidate: dict, clip_report: dict) -> str:
     decision = details.get("decision") or "not recorded"
     warnings = ", ".join(str(item) for item in details.get("warnings") or []) or "none"
     rows: list[str] = []
-    for name, label, meaning in RATING_CONTROLS:
+    for name, label, scale in RATING_CONTROLS:
         options = "".join(
-            f'<option value="{value}">{value} - {_e(scale)}</option>'
-            for value, scale in (
-                (1, meaning.split(", ", 1)[1] if name == "redundancy" else "low"),
-                (2, "low-medium"),
-                (3, "medium"),
-                (4, "medium-high"),
-                (5, "high" if name != "redundancy" else "high (worst)"),
-            )
+            f'<option value="{value}">{value} - {_e(description)}</option>'
+            for value, description in scale.items()
         )
         rows.append(
             f'<label class="rating-row"><span>{_e(label)}</span>'
             f'<select data-field="{name}"><option value="">-</option>{options}</select>'
-            f'<small>{_e(meaning)}</small></label>'
+            f'<small>{_e(scale[1])} ... {_e(scale[5])}</small></label>'
         )
     return f"""
 <fieldset class="rating" data-rating-clip="{_e(clip_id)}">
@@ -218,16 +228,15 @@ def build_review_html(
 
     sheet_path = out_path / "evaluation" / "rating-sheet.json"
     sheet = _load_json(sheet_path)
-    sheet_valid = (
-        sheet.get("version") == 1
-        and isinstance(sheet.get("campaign_id"), str)
-        and isinstance(sheet.get("candidates"), list)
-        and bool(sheet["candidates"])
-        and all(
-            isinstance(item, dict) and isinstance(item.get("clip_id"), str)
-            for item in sheet["candidates"]
-        )
+    known_clip_ids = set(clips_state) | {
+        path.parent.name for path in (out_path / "clips").glob("*/clip.json")
+    }
+    sheet_errors = (
+        validate_sheet(sheet, campaign_id=brief.campaign_id, known_clip_ids=known_clip_ids)
+        if sheet_path.is_file()
+        else ["no rating sheet"]
     )
+    sheet_valid = sheet_path.is_file() and not sheet_errors
     sheet_by_clip = {item["clip_id"]: item for item in sheet.get("candidates") or []} if sheet_valid else {}
     if sheet_valid:
         sheet_notice = (
@@ -236,8 +245,10 @@ def build_review_html(
         )
     elif sheet_path.is_file():
         sheet_notice = (
-            '<p class="fail">evaluation/rating-sheet.json exists but is invalid; rating controls are hidden. '
-            "Re-run: <code>python -m clipagent evaluate &lt;brief&gt;</code></p>"
+            '<p class="fail">evaluation/rating-sheet.json is not usable for this campaign; '
+            "rating controls are hidden.</p><ul>"
+            + "".join(f"<li>{_e(error)}</li>" for error in sheet_errors)
+            + '</ul><p>Regenerate it: <code>python -m clipagent evaluate &lt;brief&gt;</code></p>'
         )
     else:
         sheet_notice = (

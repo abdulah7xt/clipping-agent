@@ -187,3 +187,34 @@ def test_spearman_with_ties_and_constant_lists():
     assert _spearman([1, 2, 2, 3], [1, 2, 2, 3]) == 1.0
     assert _spearman([1, 1, 1], [2, 3, 4]) is None
     assert _spearman([1], [1]) is None
+
+
+def test_unknown_rating_fields_are_rejected_explicitly():
+    result = validate_submission(
+        _sheet(), _submission([{"clip_id": "clip-01", "ratings": _ratings(vibes=5)}])
+    )
+    assert result["ok"] is False
+    assert any("unknown rating field" in error for error in result["errors"])
+
+
+def test_boolean_schema_version_is_rejected():
+    result = validate_submission(_sheet(), _submission([], version=True))
+    assert result["ok"] is False
+    assert any("version" in error for error in result["errors"])
+
+
+def test_malformed_candidate_collection_fails_clearly():
+    result = validate_submission(_sheet(), _submission("not-a-list"))
+    assert result["ok"] is False
+    assert any("candidates must be a list" in error for error in result["errors"])
+
+
+def test_validate_sheet_requires_matching_campaign_and_known_ids():
+    from clipagent.evaluation import validate_sheet
+
+    good = _sheet()
+    assert validate_sheet(good, campaign_id="camp", known_clip_ids={"clip-01", "clip-02"}) == []
+    assert validate_sheet(good, campaign_id="other", known_clip_ids={"clip-01", "clip-02"})
+    assert validate_sheet(good, campaign_id="camp", known_clip_ids={"clip-01"})
+    assert validate_sheet({**good, "version": True}, campaign_id="camp", known_clip_ids={"clip-01", "clip-02"})
+    assert validate_sheet({**good, "candidates": []}, campaign_id="camp", known_clip_ids={"clip-01"})

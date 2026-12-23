@@ -166,13 +166,16 @@ def validate_submission(sheet: dict, submission: dict) -> dict:
     errors: list[str] = []
     if not isinstance(submission, dict):
         return {"ok": False, "errors": ["submission must be a JSON object"], "validated": {}, "missing": [], "rated": 0}
-    if submission.get("version") != sheet.get("version"):
-        errors.append(f"schema version mismatch: expected {sheet.get('version')!r}")
-    if submission.get("campaign_id") != sheet.get("campaign_id"):
+    if submission.get("version") != sheet.get("version") or isinstance(submission.get("version"), bool):
+        errors.append(f"schema version mismatch: expected the integer {sheet.get('version')!r}")
+    if not isinstance(submission.get("campaign_id"), str) or submission.get("campaign_id") != sheet.get("campaign_id"):
         errors.append(f"campaign id mismatch: expected {sheet.get('campaign_id')!r}")
     known = {item["clip_id"]: item for item in sheet.get("candidates") or []}
     validated: dict[str, dict] = {}
-    for index, item in enumerate(submission.get("candidates") or []):
+    candidates = submission.get("candidates")
+    if not isinstance(candidates, list):
+        return {"ok": False, "errors": errors + ["candidates must be a list"], "validated": {}, "missing": list(known), "rated": 0}
+    for index, item in enumerate(candidates):
         if not isinstance(item, dict):
             errors.append(f"candidate {index}: must be an object")
             continue
@@ -201,6 +204,9 @@ def validate_submission(sheet: dict, submission: dict) -> dict:
                 continue
             clean[field_name] = value
         comments = ratings.get("comments", "")
+        unknown = sorted(set(ratings) - set(RATING_FIELDS) - {"comments"})
+        if unknown:
+            errors.append(f"candidate {clip_id}: unknown rating field(s): {', '.join(unknown)}")
         if not isinstance(comments, str):
             errors.append(f"candidate {clip_id}: comments must be a string")
         elif len(comments) > COMMENT_LIMIT:
@@ -332,3 +338,46 @@ def write_rating_submission(out_dir: str | Path, report: dict) -> tuple[Path, Pa
         )
     md_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return json_path, md_path
+
+
+SHEET_VERSION = 1
+
+
+def validate_sheet(sheet: dict, *, campaign_id: str, known_clip_ids: set[str]) -> list[str]:
+    """Validate a rating sheet before the review page renders rating controls."""
+    errors: list[str] = []
+    if not isinstance(sheet, dict):
+        return ["rating sheet must be a JSON object"]
+    version = sheet.get("version")
+    if isinstance(version, bool) or not isinstance(version, int) or version != SHEET_VERSION:
+        errors.append(f"schema version must be the integer {SHEET_VERSION}")
+    if not isinstance(sheet.get("campaign_id"), str) or sheet.get("campaign_id") != campaign_id:
+        errors.append(
+            f"campaign id mismatch: sheet {sheet.get('campaign_id')!r} is not the active campaign {campaign_id!r}"
+        )
+    candidates = sheet.get("candidates")
+    if not isinstance(candidates, list):
+        errors.append("candidates must be a list")
+        return errors
+    if not candidates:
+        errors.append("no candidates in the rating sheet")
+        return errors
+    seen: set[str] = set()
+    for index, item in enumerate(candidates):
+        if not isinstance(item, dict):
+            errors.append(f"candidate {index}: must be an object")
+            continue
+        clip_id = item.get("clip_id")
+        if not isinstance(clip_id, str) or not clip_id.strip():
+            errors.append(f"candidate {index}: clip_id must be a non-empty string")
+            continue
+        if clip_id in seen:
+            errors.append(f"candidate {index}: duplicate clip_id {clip_id!r}")
+        seen.add(clip_id)
+        if clip_id not in known_clip_ids:
+            errors.append(f"candidate {index}: clip_id {clip_id!r} is not in the current campaign selection")
+        for field_name in ("start", "end"):
+            value = item.get(field_name)
+            if value is not None and (isinstance(value, bool) or not isinstance(value, (int, float))):
+                errors.append(f"candidate {clip_id}: {field_name} must be numeric")
+    return errors

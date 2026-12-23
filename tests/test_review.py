@@ -61,7 +61,8 @@ def _write_sheet(out_dir, campaign_id="sheet-camp", candidates=None) -> dict:
         "version": 1,
         "campaign_id": campaign_id,
         "candidates": candidates
-        or [{"clip_id": "clip-01", "start": 0.0, "end": 4.0, "total_score": 42.0, "interest_score": 0.7}],
+        if candidates is not None
+        else [{"clip_id": "clip-01", "start": 0.0, "end": 4.0, "total_score": 42.0, "interest_score": 0.7}],
     }
     (evaluation / "rating-sheet.json").write_text(json.dumps(sheet), encoding="utf-8")
     return sheet
@@ -104,16 +105,73 @@ def test_review_page_rejects_invalid_rating_sheet(single_rendered_campaign) -> N
     evaluation.mkdir(exist_ok=True)
     (evaluation / "rating-sheet.json").write_text('{"version": 1, "campaign_id": "x", "candidates": "bad"}', encoding="utf-8")
     html = build_review_html(settings, brief, out_dir)
-    assert "exists but is invalid" in html
+    assert "is not usable for this campaign" in html
+    assert "candidates must be a list" in html
+    assert "python -m clipagent evaluate" in html
     assert 'id="download-ratings"' not in html
 
 
-def test_review_page_escapes_untrusted_sheet_values(single_rendered_campaign) -> None:
+def test_review_page_hides_controls_for_other_campaign_versions_and_duplicates(single_rendered_campaign) -> None:
     settings, brief, _brief_path, out_dir = _ids(single_rendered_campaign)
-    _write_sheet(out_dir, campaign_id="</script><script>alert(1)</script>")
+    _write_sheet(out_dir, campaign_id="some-other-campaign")
     html = build_review_html(settings, brief, out_dir)
-    assert "</script><script>alert(1)" not in html
-    assert "\\u003c/script" in html
+    assert "campaign id mismatch" in html
+    assert 'id="download-ratings"' not in html
+    assert "data-rating-clip" not in html
+
+
+def test_review_page_rejects_boolean_version_and_duplicate_ids(single_rendered_campaign) -> None:
+    settings, brief, _brief_path, out_dir = _ids(single_rendered_campaign)
+    sheet = _write_sheet(out_dir, campaign_id=brief.campaign_id)
+    sheet["version"] = True
+    (out_dir / "evaluation" / "rating-sheet.json").write_text(json.dumps(sheet), encoding="utf-8")
+    html = build_review_html(settings, brief, out_dir)
+    assert "schema version must be the integer 1" in html
+    assert 'id="download-ratings"' not in html
+
+    sheet["version"] = 1
+    sheet["candidates"] = [{"clip_id": "clip-01"}, {"clip_id": "clip-01"}]
+    (out_dir / "evaluation" / "rating-sheet.json").write_text(json.dumps(sheet), encoding="utf-8")
+    html = build_review_html(settings, brief, out_dir)
+    assert "duplicate clip_id" in html
+    assert 'id="download-ratings"' not in html
+
+
+def test_review_page_handles_empty_and_inconsistent_candidates(single_rendered_campaign) -> None:
+    settings, brief, _brief_path, out_dir = _ids(single_rendered_campaign)
+    _write_sheet(out_dir, campaign_id=brief.campaign_id, candidates=[])
+    html = build_review_html(settings, brief, out_dir)
+    assert "no candidates in the rating sheet" in html
+    assert 'id="download-ratings"' not in html
+
+    _write_sheet(out_dir, campaign_id=brief.campaign_id, candidates=[{"clip_id": "clip-99"}])
+    html = build_review_html(settings, brief, out_dir)
+    assert "is not in the current campaign selection" in html
+    assert 'id="download-ratings"' not in html
+
+
+def test_rating_scale_labels_are_explicit(single_rendered_campaign) -> None:
+    settings, brief, _brief_path, out_dir = _ids(single_rendered_campaign)
+    _write_sheet(out_dir, campaign_id=brief.campaign_id)
+    html = build_review_html(settings, brief, out_dir)
+    assert "1 - distinct" in html
+    assert "5 - highly redundant (worse)" in html
+    assert "1 - not interesting" in html
+    assert "5 - very interesting" in html
+    assert "1 - cut off" in html
+    assert "5 - complete moment" in html
+    assert "1 - needs prior context" in html
+    assert "5 - understandable on its own" in html
+    assert "1 - 5" not in html
+
+
+def test_json_for_html_escapes_script_breaks() -> None:
+    from clipagent.review import _json_for_html
+
+    payload = _json_for_html({"campaign_id": "</script><script>alert(1)</script> &"})
+    assert "</script>" not in payload
+    assert "\\u003c/script" in payload
+    assert "\\u0026" in payload
 
 
 def test_review_page_does_not_change_campaign_artifacts(single_rendered_campaign) -> None:
