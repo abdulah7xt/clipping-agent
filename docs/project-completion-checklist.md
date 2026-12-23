@@ -105,3 +105,10 @@ Nothing on this checklist counts as live social integration; real providers are 
 - `review.html` now includes a per-clip decision/notes form and a JSON download for the review session, alongside the existing player, captions, validation details, external evaluations, storyboard and selection-rating controls.
 - Real acceptance on a COPIED acceptance-fresh-2 workspace: both clip players present, both review forms present, a session recorded and reloaded/validated, a stale-hash session rejected, and the ORIGINAL campaign's state.json, review.html and both clip hashes unchanged.
 - Weighted completion: 57/100 (human/independent AI evaluation 7/10 for a demonstrated, persisted review workstation on real clips; no credit for external AI evaluations or owner ratings that do not exist).
+
+## 2026-12-23 - comparative framing preview generation (increment 10, partial)
+
+- New `clipagent/framing_previews.py` and CLI `framing-previews <brief> [--clip] [--out-root]`: renders crop, blur-pad and motion variants from each clip's real source window into a unique non-overwriting folder, records per-mode status/sha256/size/reframe metadata, marks stale originals and never replaces the reviewed clips.
+- Tests: 4 in tests\test_framing_previews.py (manifest and hashes, 1080x1920 probe, original clip unchanged, unique runs, per-mode failure recorded, unsafe clip id rejected).
+- NOT demonstrated on the real acceptance clips and NOT integrated into the review workstation in this increment; browser acceptance, extended editorial rating import and evaluator-workflow integration remain incomplete.
+- Weighted completion remains 57/100: the rubric awards the framing point only after integration and demonstration on current acceptance media.

@@ -27,6 +27,7 @@ from .external_eval import (
     validate_external_evaluation,
 )
 from .footage import discover_footage, ingest_manifest, save_manifest
+from .framing_previews import build_framing_previews
 from .frames import clip_storyboard
 from .instagram import PublishError, selftest
 from .intake import IntakeError, intake_campaign
@@ -1044,6 +1045,18 @@ def _cmd_storyboard(settings: Settings, brief: CampaignBrief, args: argparse.Nam
     return 0 if built else 1
 
 
+def _cmd_framing_previews(settings: Settings, brief: CampaignBrief, args: argparse.Namespace) -> int:
+    try:
+        package = build_framing_previews(
+            settings, brief, clip_ids=args.clip or None, root=args.out_root
+        )
+    except (OSError, ValueError, MediaError, RenderError) as exc:
+        raise WorkflowError(str(exc)) from exc
+    print(f"Framing previews: {package}")
+    print("Comparative drafts only - the reviewed clips were not replaced.")
+    return 0
+
+
 def _cmd_record_review(settings: Settings, brief: CampaignBrief, args: argparse.Namespace) -> int:
     out_dir = campaign_out_dir(settings, brief.campaign_id)
     current: dict[str, dict] = {}
@@ -1324,6 +1337,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_review_record.add_argument("brief")
     p_review_record.add_argument("--file", required=True, help="Review session JSON downloaded from review.html")
 
+    p_framing = sub.add_parser(
+        "framing-previews", help="Render crop/blur-pad/motion previews of current clips side by side."
+    )
+    p_framing.add_argument("brief")
+    p_framing.add_argument("--clip", action="append", default=[], help="Clip id (repeatable; default all)")
+    p_framing.add_argument("--out-root", default=None, help="Parent folder (default: <campaign>/framing-previews)")
+
     p_external = sub.add_parser("import-evaluation", help="Import a third-party AI evaluation report (JSON).")
     p_external.add_argument("brief")
     p_external.add_argument("--file", required=True, help="External evaluation JSON")
@@ -1419,6 +1439,9 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "record-review":
             brief, _ = _load(args.brief)
             return _cmd_record_review(settings, brief, args)
+        if args.command == "framing-previews":
+            brief, _ = _load(args.brief)
+            return _cmd_framing_previews(settings, brief, args)
         if args.command == "import-evaluation":
             brief, _ = _load(args.brief)
             return _cmd_import_evaluation(settings, brief, args)
