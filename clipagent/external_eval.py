@@ -7,6 +7,7 @@ quality, publishing or campaign state - it only stores the report.
 from __future__ import annotations
 
 import json
+import math
 import re
 import uuid
 from datetime import datetime
@@ -181,20 +182,31 @@ def load_external_evaluations(
             data["_status"] = "stale"
             data["_status_reason"] = "the clip media changed after this report was imported"
         else:
-            duration = float(known.get("duration") or 0.0)
-            out_of_range = [
-                item.get("timestamp")
-                for item in data.get("timestamped_findings") or []
-                if isinstance(item, dict)
-                and _is_number(item.get("timestamp"))
-                and duration > 0
-                and not 0 <= float(item["timestamp"]) <= duration
-            ]
-            if out_of_range:
+            raw_duration = known.get("duration")
+            duration = None
+            if (
+                isinstance(raw_duration, (int, float))
+                and not isinstance(raw_duration, bool)
+                and math.isfinite(float(raw_duration))
+                and float(raw_duration) > 0
+            ):
+                duration = float(raw_duration)
+            if duration is None:
                 data["_status"] = "invalid"
-                data["_status_reason"] = f"timestamp(s) outside the current clip duration: {out_of_range}"
+                data["_status_reason"] = "current clip duration is unavailable; timestamps cannot be validated"
             else:
-                data["_status"] = "current"
-                data["_status_reason"] = ""
+                out_of_range = [
+                    item.get("timestamp")
+                    for item in data.get("timestamped_findings") or []
+                    if isinstance(item, dict)
+                    and _is_number(item.get("timestamp"))
+                    and not 0 <= float(item["timestamp"]) <= duration
+                ]
+                if out_of_range:
+                    data["_status"] = "invalid"
+                    data["_status_reason"] = f"timestamp(s) outside the current clip duration: {out_of_range}"
+                else:
+                    data["_status"] = "current"
+                    data["_status_reason"] = ""
         grouped.setdefault(data["clip_id"], []).append(data)
     return grouped

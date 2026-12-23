@@ -26,6 +26,7 @@ from .external_eval import (
     validate_external_evaluation,
 )
 from .footage import discover_footage, ingest_manifest, save_manifest
+from .frames import clip_storyboard
 from .instagram import PublishError, selftest
 from .intake import IntakeError, intake_campaign
 from .logging_setup import setup_logging
@@ -952,6 +953,50 @@ def _cmd_import_evaluation(settings: Settings, brief: CampaignBrief, args: argpa
     return 0
 
 
+def _cmd_storyboard(settings: Settings, brief: CampaignBrief, args: argparse.Namespace) -> int:
+    out_dir = campaign_out_dir(settings, brief.campaign_id)
+    state = load_state(out_dir, brief.campaign_id)
+    selection_path = out_dir / "selection.json"
+    selection = json.loads(selection_path.read_text(encoding="utf-8")) if selection_path.is_file() else {}
+    cuts_by_clip = {
+        item.get("clip_id"): item.get("scene_cuts_in_source") or []
+        for item in selection.get("selections") or []
+    }
+    targets = args.clip or list(state.get("clips") or {})
+    if not targets:
+        raise WorkflowError("No clips found. Run the pipeline first: python -m clipagent run <brief>")
+    built = 0
+    for clip_id in targets:
+        clip_dir = out_dir / "clips" / clip_id
+        clip_path = clip_dir / "clip.mp4"
+        if not clip_path.is_file():
+            print(f"{clip_id}: skipped (missing clip.mp4)")
+            continue
+        target = out_dir / "storyboards" / clip_id
+        if target.exists():
+            print(f"{clip_id}: storyboard already exists, not overwritten: {target}")
+            continue
+        meta_path = clip_dir / "clip.json"
+        meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.is_file() else {}
+        source_start = float((meta.get("source") or {}).get("start") or 0.0)
+        try:
+            payload = clip_storyboard(
+                settings,
+                clip_path,
+                target,
+                source_start=source_start,
+                max_frames=12,
+                scene_cuts=cuts_by_clip.get(clip_id),
+            )
+        except (MediaError, ValueError, FileExistsError) as exc:
+            print(f"{clip_id}: storyboard failed: {exc}")
+            continue
+        built += 1
+        print(f"{clip_id}: {len(payload['clip_relative_timestamps'])} frames -> {target}")
+    print("Storyboards are extracted visual evidence, not semantic understanding.")
+    return 0 if built else 1
+
+
 def _cmd_record_ratings(settings: Settings, brief: CampaignBrief, args: argparse.Namespace) -> int:
     out_dir = campaign_out_dir(settings, brief.campaign_id)
     sheet_path = out_dir / "evaluation" / "rating-sheet.json"
@@ -1208,6 +1253,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_external.add_argument("brief")
     p_external.add_argument("--file", required=True, help="External evaluation JSON")
 
+    p_storyboard = sub.add_parser("storyboard", help="Extract storyboard frames and a contact sheet for rendered clips.")
+    p_storyboard.add_argument("brief")
+    p_storyboard.add_argument("--clip", action="append", default=[], help="Clip id (repeatable; default all)")
+
     p_publish = sub.add_parser("publish", help="Publish approved clips via the Instagram API, or export if not configured.")
     p_publish.add_argument("brief")
     p_publish.add_argument("--clip", action="append", default=[], help="Approved clip id to publish (repeatable; default all)")
@@ -1285,6 +1334,9 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "import-evaluation":
             brief, _ = _load(args.brief)
             return _cmd_import_evaluation(settings, brief, args)
+        if args.command == "storyboard":
+            brief, _ = _load(args.brief)
+            return _cmd_storyboard(settings, brief, args)
         if args.command == "publish":
             brief, _ = _load(args.brief)
             return _cmd_publish(settings, brief, args)

@@ -114,3 +114,37 @@ def extract_frame_evidence(
         encoding="utf-8",
     )
     return evidence
+
+
+def clip_storyboard(
+    settings: Settings,
+    source: str | Path,
+    out_dir: str | Path,
+    *,
+    source_start: float = 0.0,
+    max_frames: int = 12,
+    scene_cuts: list[float] | None = None,
+) -> dict:
+    """Deterministic storyboard (<= max_frames) with clip and source timestamps."""
+    if max_frames < 1:
+        raise ValueError("max_frames must be positive")
+    info = probe(settings, source)
+    fps = max(0.1, min(2.0, max_frames / max(info.duration, 0.1)))
+    evidence = extract_frame_evidence(settings, source, out_dir, fps=fps, columns=4, thumb_width=216)
+    payload = json.loads(Path(evidence.provenance).read_text(encoding="utf-8"))
+    cuts = [round(float(cut), 3) for cut in (scene_cuts or []) if 0 <= float(cut) <= info.duration][:3]
+    payload.update(
+        {
+            "source_start": round(float(source_start), 3),
+            "clip_relative_timestamps": evidence.timestamps,
+            "source_relative_timestamps": [
+                round(float(source_start) + value, 3) for value in evidence.timestamps
+            ],
+            "scene_cut_timestamps": cuts,
+            "max_frames": max_frames,
+            "frame_limit_respected": evidence.frame_count <= max_frames,
+            "semantic_understanding": NOT_PERFORMED,
+        }
+    )
+    Path(evidence.provenance).write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    return payload

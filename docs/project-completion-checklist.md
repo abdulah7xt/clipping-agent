@@ -66,3 +66,11 @@ Nothing on this checklist counts as live social integration; real providers are 
 - Statuses are CURRENT, STALE, INVALID and UNMATCHED; historical files are never deleted and all reports remain labelled opinions. Regression tests cover empty/partial mappings, changed bytes, matching hash, malformed fields, invalid date/digest/findings/severity, missing suggested changes, invalid confidence/verdict, out-of-duration timestamps and corrupt JSON; campaign/approval state is untouched.
 - NOT completed in this increment: frame/contact-sheet storyboards in review, the editorial evidence timeline, the `prepare-evaluation` package generator, extended editorial rating artifact, the isolated acceptance-fresh-2 evaluation package and review page.
 - Weighted completion remains 54/100.
+
+## 2026-12-23 - visual evidence (increment 5, partial)
+
+- Invalid current-clip durations (missing, zero, negative, NaN, infinite) now make a stored evaluation INVALID with a clear reason; they can never be CURRENT. Regression tests added.
+- New `clipagent storyboard <brief> [--clip ID]` command and `frames.clip_storyboard()`: real frames from the rendered clip (<=12), clip-relative and source-relative timestamps, frame SHA-256, contact sheet, per-clip non-overwriting evidence folders. The offline review page displays the contact sheet and timestamp table when the evidence exists; it states that frames are not semantic understanding.
+- Real footage: generated storyboards for both `acceptance-fresh-2` clips in a NEW isolated folder (clip-01 source 0.0-4.5s, clip-02 9.7-14.2s; 10 frames each, contact sheets present). The original campaign and review page were not modified.
+- NOT completed: editorial evidence timeline, `prepare-evaluation` package generator, two-evaluator comparison, extended editorial rating artifact, and a new acceptance review page.
+- Weighted completion: 55/100 (human/AI evaluation category 5/10 for integrated storyboard evidence; no credit for external evaluation or human ratings, which do not exist).

@@ -240,3 +240,16 @@ def test_stale_external_evaluation_is_kept_but_not_shown_as_current(single_rende
     assert "not current feedback" in html
     assert "the clip media changed" in html
     assert path.is_file()  # never deleted automatically
+
+
+def test_review_page_shows_real_storyboard_when_present(single_rendered_campaign) -> None:
+    from clipagent.frames import clip_storyboard
+
+    settings, brief, _brief_path, out_dir = _ids(single_rendered_campaign)
+    clip_storyboard(
+        settings, out_dir / "clips" / "clip-01" / "clip.mp4", out_dir / "storyboards" / "clip-01", max_frames=4
+    )
+    html = build_review_html(settings, brief, out_dir)
+    assert "Storyboard (real frames" in html
+    assert 'src="storyboards/clip-01/' in html
+    assert "Clip t" in html and "Source t" in html

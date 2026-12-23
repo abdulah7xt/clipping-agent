@@ -70,7 +70,7 @@ Method: source inspection of `clipagent/` and `bridge/` imports plus the CLI com
     {"module": "clipagent/onboarding.py", "consumer": "clipagent/cli.py", "status": "WIRED"},
     {"module": "clipagent/platforms.py", "consumer": "clipagent/platform_export.py", "status": "LIBRARY_ONLY"},
     {"module": "clipagent/platform_export.py", "consumer": "clipagent/cli.py", "status": "WIRED"},
-    {"module": "clipagent/frames.py", "consumer": null, "status": "NOT_WIRED"},
+    {"module": "clipagent/frames.py", "consumer": "clipagent/cli.py", "status": "WIRED"},
     {"module": "clipagent/alignment.py", "consumer": "clipagent/pipeline.py", "status": "WIRED"},
     {"module": "clipagent/analytics.py", "consumer": null, "status": "NOT_WIRED"},
     {"module": "clipagent/publishing.py", "consumer": null, "status": "NOT_WIRED"},

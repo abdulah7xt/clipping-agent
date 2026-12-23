@@ -194,3 +194,15 @@ def test_corrupt_json_is_diagnosed_not_assigned(tmp_path: Path):
     grouped = load_external_evaluations(tmp_path, {})
     assert "broken.json" in grouped["_unparseable"][0]["file"]
     assert "clip-01" not in grouped
+
+
+@pytest.mark.parametrize("bad_duration", [0, 0.0, -1.0, None, float("nan"), float("inf")])
+def test_invalid_current_duration_never_marks_current(tmp_path: Path, bad_duration):
+    known = _known(tmp_path)
+    save_external_evaluation(tmp_path, _valid_report(known["clip-01"]["sha256"]))
+    grouped = load_external_evaluations(
+        tmp_path, {"clip-01": {"sha256": known["clip-01"]["sha256"], "duration": bad_duration}}
+    )
+    item = grouped["clip-01"][0]
+    assert item["_status"] == "invalid"
+    assert "duration is unavailable" in item["_status_reason"]

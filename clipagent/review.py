@@ -253,6 +253,36 @@ def _external_reports(reports: list[dict]) -> str:
     return html_blocks
 
 
+def _storyboard_section(out_path: Path, clip_id: str) -> str:
+    """Real extracted frames and timestamps; never a semantic description."""
+    payload = _load_json(out_path / "storyboards" / clip_id / "frames.json")
+    sheet = payload.get("contact_sheet") if isinstance(payload, dict) else None
+    if not sheet:
+        return ""
+    sheet_rel = f"storyboards/{clip_id}/{Path(str(sheet)).name}"
+    rows = "".join(
+        f"<tr><td>{index}</td><td>{_e(clip_t)}s</td><td>{_e(source_t)}s</td></tr>"
+        for index, (clip_t, source_t) in enumerate(
+            zip(
+                payload.get("clip_relative_timestamps") or [],
+                payload.get("source_relative_timestamps") or [],
+            ),
+            start=1,
+        )
+    )
+    frame_links = " ".join(
+        f'<a href="storyboards/{clip_id}/frames/{_e(name)}">{_e(name)}</a>'
+        for name in sorted(payload.get("frame_sha256") or {})
+    )
+    return (
+        '<section class="storyboard"><h4>Storyboard (real frames, not semantic understanding)</h4>'
+        f'<img class="contact" src="{_e(sheet_rel)}" alt="storyboard contact sheet">'
+        "<table><thead><tr><th>#</th><th>Clip t</th><th>Source t</th></tr></thead>"
+        f"<tbody>{rows}</tbody></table>"
+        f'<p class="muted">Frames: {frame_links}</p></section>'
+    )
+
+
 def build_review_html(
     settings: Settings,
     brief: CampaignBrief,
@@ -421,6 +451,7 @@ def build_review_html(
       </div>
       {_rating_form(clip_id, sheet_by_clip[clip_id], clip_report) if clip_id in sheet_by_clip else ""}
       {_external_reports(external_by_clip.get(clip_id) or [])}
+      {_storyboard_section(out_path, clip_id)}
     </div>
   </div>
 </article>"""
@@ -456,6 +487,7 @@ def build_review_html(
   .rating-row textarea {{ grid-column: 2 / span 2; width: 100%; font: inherit; }}
   .rating-row select {{ padding: 3px; }}
   .rating-export {{ border-top: 1px solid var(--border); margin-top: 24px; padding-top: 12px; }}
+  .storyboard img.contact {{ max-width: 100%; border-radius: 8px; }}
   button {{ font: inherit; padding: 6px 12px; border-radius: 8px; border: 1px solid var(--border); cursor: pointer; }}
   @media (max-width: 760px) {{ .layout {{ grid-template-columns: 1fr; }} }}
 </style>

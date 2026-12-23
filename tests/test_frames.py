@@ -45,3 +45,33 @@ def test_unreadable_source_fails(settings, tmp_path: Path):
     bad.write_bytes(b"not a video")
     with pytest.raises(MediaError):
         extract_frame_evidence(settings, bad, tmp_path / "out")
+
+
+def test_clip_storyboard_is_capped_and_maps_source_timestamps(settings, synthetic_video: Path, tmp_path: Path):
+    from clipagent.frames import clip_storyboard
+
+    payload = clip_storyboard(settings, synthetic_video, tmp_path / "sb", source_start=2.5, max_frames=6)
+    assert payload["frame_limit_respected"] is True
+    assert 0 < len(payload["clip_relative_timestamps"]) <= 6
+    assert payload["source_relative_timestamps"] == [
+        round(2.5 + value, 3) for value in payload["clip_relative_timestamps"]
+    ]
+    assert Path(payload["contact_sheet"]).is_file()
+    assert payload["semantic_understanding"] == "NOT_PERFORMED"
+
+
+def test_clip_storyboard_refuses_to_overwrite(settings, synthetic_video: Path, tmp_path: Path):
+    from clipagent.frames import clip_storyboard
+
+    clip_storyboard(settings, synthetic_video, tmp_path / "sb", max_frames=4)
+    with pytest.raises(FileExistsError):
+        clip_storyboard(settings, synthetic_video, tmp_path / "sb", max_frames=4)
+
+
+def test_clip_storyboard_corrupt_video(settings, tmp_path: Path):
+    from clipagent.frames import clip_storyboard
+
+    bad = tmp_path / "bad.mp4"
+    bad.write_bytes(b"not a video")
+    with pytest.raises(MediaError):
+        clip_storyboard(settings, bad, tmp_path / "sb")
