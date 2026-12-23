@@ -144,7 +144,8 @@ def build_ffmpeg_command(
                 f"[{music_index}:a]volume={music_volume:.3f},atrim=0:{duration:.3f},asetpts=PTS-STARTPTS[music]"
             )
             audio_chains.append(
-                f"{base}[music]amix=inputs=2:duration=longest:dropout_transition=0:normalize=0[mixed]"
+                f"{base}[music]amix=inputs=2:duration=longest:dropout_transition=0:normalize=0,"
+                f"alimiter=limit=0.95[mixed]"
             )
             mix_label = "[mixed]"
         tail: list[str] = []
@@ -198,6 +199,7 @@ def render_clip(
     normalize_audio: bool = False,
     loop_music: bool = True,
     fade_out: float = 0.0,
+    music_ducking: str = "none",
     timeout: float = 900,
 ) -> dict:
     """Render one clip and return a metadata dictionary describing what was applied."""
@@ -303,5 +305,6 @@ def render_clip(
         "music_volume": music_volume if music is not None else None,
         "normalized": bool(normalize_audio),
         "fade_out": fade_out if music is not None else 0.0,
+        "music_ducking": music_ducking if music is not None else "none",
         "reframe": reframe_info,
     }

@@ -57,6 +57,21 @@ A campaign rerun **refuses** to overwrite existing `clips/`/`export/`. Use
 - Archive to roll back a rerun: the archive folder holds the previous
   `clips/`, `export/`, zip and a copy of `state.json`.
 
+## Music
+
+- Explicit track: `audio.music: ../music/track.mp3` (relative to the brief folder).
+- Automatic local music: `audio.auto_music: true` plus `audio.music_library: <folder>`.
+  The folder must contain a `LICENSES.json` object mapping each track filename to
+  its documented usage rights. Only files present in both the manifest and the
+  folder are eligible; selection is deterministic per campaign ID.
+- No track is ever downloaded or assumed licensed. If no eligible track exists,
+  rendering continues without music and the reason is recorded in `clip.json`
+  (`render.music_selection.fallback_reason`).
+- `audio.music_volume` keeps music subordinate (default 0.25) and the mix passes
+  through `alimiter=limit=0.95` to prevent clipping.
+- Speech-aware ducking is **not applied**: reliable speech intervals are not
+  available locally, and this is recorded honestly rather than claimed.
+
 ## Stop conditions
 
 Publishing, account connections, deployments and paid services are owner-gated.

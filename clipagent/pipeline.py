@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import shutil
@@ -140,6 +141,47 @@ def _archive_outputs(out_dir: Path, paths: list[Path]) -> Path:
                 pass
         raise
     return archive
+
+
+def _resolve_music(brief: CampaignBrief, campaign_dir: Path) -> tuple[Path | None, str | None, dict]:
+    """Choose explicit or auto-selected music, recording every fallback reason."""
+    selection: dict = {
+        "mode": "disabled",
+        "track": None,
+        "rights": None,
+        "fallback_reason": None,
+        "ducking": "not_applied_no_reliable_speech_intervals",
+    }
+    if brief.audio.music:
+        path = brief.resolve_asset(brief.audio.music, campaign_dir)
+        selection.update({"mode": "explicit", "track": brief.audio.music})
+        if path is None or not path.is_file():
+            selection["fallback_reason"] = f"explicit music asset not found: {brief.audio.music}"
+            return None, selection["fallback_reason"], selection
+        return path, None, selection
+    if not brief.audio.auto_music:
+        return None, None, selection
+    selection["mode"] = "auto"
+    library = brief.resolve_asset(brief.audio.music_library, campaign_dir) if brief.audio.music_library else None
+    if library is None or not library.is_dir():
+        selection["fallback_reason"] = "auto music requested but music_library is not configured or missing"
+        return None, selection["fallback_reason"], selection
+    try:
+        manifest = json.loads((library / "LICENSES.json").read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        selection["fallback_reason"] = f"music license manifest unreadable: {exc}"
+        return None, selection["fallback_reason"], selection
+    if not isinstance(manifest, dict) or not manifest:
+        selection["fallback_reason"] = "music license manifest is empty or invalid"
+        return None, selection["fallback_reason"], selection
+    eligible = sorted(name for name in manifest if (library / name).is_file())
+    if not eligible:
+        selection["fallback_reason"] = "no eligible licensed track in the music library"
+        return None, selection["fallback_reason"], selection
+    index = int(hashlib.sha256(brief.campaign_id.encode("utf-8")).hexdigest(), 16) % len(eligible)
+    track = eligible[index]
+    selection.update({"track": track, "rights": manifest[track]})
+    return library / track, None, selection
 
 
 def run_campaign(
@@ -312,11 +354,7 @@ def run_campaign(
 
     # 5. Render, caption, record ------------------------------------------
     variations = max(1, int(brief.selection.variations))
-    music_path = brief.resolve_asset(brief.audio.music, campaign_dir)
-    music_error: str | None = None
-    if brief.audio.music and (music_path is None or not music_path.is_file()):
-        music_error = f"music asset not found: {brief.audio.music}"
-        music_path = None
+    music_path, music_error, music_selection = _resolve_music(brief, campaign_dir)
     jobs: list[tuple] = []
     for window_index, (asset, info, window, cuts) in enumerate(selections, start=1):
         for variation in range(1, variations + 1):
@@ -432,6 +470,7 @@ def run_campaign(
                 has_audio=info.has_audio,
                 music_path=music_path,
                 music_volume=brief.audio.music_volume,
+                music_ducking=music_selection["ducking"],
                 normalize_audio=(
                     brief.audio.normalize if brief.audio.normalize is not None else info.has_audio
                 ),
@@ -499,6 +538,7 @@ def run_campaign(
                 "music_applied": bool(render_info["music_applied"]),
                 "music_asset": render_info["music_asset"],
                 "music_error": music_error,
+                "music_selection": music_selection,
                 "music_volume": brief.audio.music_volume,
                 "audio_normalized": bool(render_info["normalized"]),
                 "reframe": render_info.get("reframe"),

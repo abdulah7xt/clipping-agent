@@ -241,6 +241,7 @@ def test_build_command_mixes_music_normalizes_and_fades(settings, tmp_path: Path
     graph = args[args.index("-filter_complex") + 1]
     assert "[1:a]volume=0.300,atrim=0:10.000,asetpts=PTS-STARTPTS[music]" in graph
     assert "[0:a][music]amix=inputs=2:duration=longest:dropout_transition=0:normalize=0" in graph
+    assert "alimiter=limit=0.95" in graph  # clipping safeguard after the mix
     assert "loudnorm=I=-16:TP=-1.5:LRA=11" in graph
     assert "afade=t=out:st=8.000:d=2.000" in graph
     maps = [args[i + 1] for i, item in enumerate(args) if item == "-map"]

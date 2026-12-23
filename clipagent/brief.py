@@ -166,6 +166,9 @@ class AudioSpec(_Base):
     """Optional separate music track mixed under the footage's own audio."""
 
     music: str | None = None
+    # Optional: pick a deterministic track from a documented, licensed library.
+    auto_music: bool = False
+    music_library: str | None = None
     music_volume: float = Field(default=0.25, ge=0.0, le=2.0)
     # None = auto: normalize audio-bearing clips. Explicit true/false always wins.
     normalize: bool | None = None
