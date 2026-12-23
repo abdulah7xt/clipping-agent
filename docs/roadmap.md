@@ -2,6 +2,11 @@
 
 Ordered remaining work. Dependencies are listed; owner-gated items are marked.
 
+## 0. Fresh acceptance run (done 2026-12-23)
+Two validated clips with motion reframing, normalized audio and cue validation
+were produced from authorized footage. Both are `REVISE` and await human review.
+See `docs/acceptance-20261223-fresh-campaign.md`.
+
 ## 1. Evidence for selection quality (next)
 Collect human ratings with `python -m clipagent evaluate <brief>` on real
 candidates, then tune interest weights **only** against those ratings.

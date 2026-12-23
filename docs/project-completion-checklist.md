@@ -26,8 +26,9 @@ Legend: COMPLETE / PARTIAL / MISSING / BLOCKED (owner or external) / NOT_ASSESSE
 | Local orchestration (manager/supervisor) | COMPLETE | `bridge/manager.py`, `supervisor.py` | manager/supervisor tests | hosted execution not deployed | YES for hosting |
 | Task journal, retries, recovery | COMPLETE | `bridge/manager.py` | transition/recovery/STOP tests | - | none |
 | CLI integration | COMPLETE | `cli.py` | CLI tests | - | none |
-| Real-campaign platform-export smoke | BLOCKED | `spring-launch` legacy campaign | manifest verified earlier | the only approved clip predates the quality gate, so current gates refuse it | none |
-| Documentation and runbooks | PARTIAL | `README.md`, `docs/` | documentation drift tests | README is long; remote master is synchronized at `6e82951` (the workflow draft and stray log stay intentionally uncommitted) | none |
+| Fresh isolated campaign acceptance | COMPLETE (run) / human review pending | `docs/acceptance-20261223-fresh-campaign.md` | 2 clips, motion reframe, cue validation, 66 checks passed | both clips are REVISE; none approved | YES for approval |
+| Real-campaign platform-export smoke | BLOCKED | `spring-launch` legacy campaign + fresh acceptance | manifest verified earlier; fresh run has no approved clip | no current-gate clip is human-approved, so export remains blocked | YES for approval |
+| Documentation and runbooks | PARTIAL | `README.md`, `docs/` | documentation drift tests | README is long; `origin/master` is synchronized after each accepted milestone | none |
 | Visual-semantic understanding | NOT_ASSESSED | - | - | no approved local vision model |
 | Speech alignment | NOT_ASSESSED | `alignment.py` | cue validation tests | no real transcript |
 
