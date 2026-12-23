@@ -99,7 +99,11 @@ def _report(clip_id="clip-01", digest="a" * 64, evaluator="Retensis", **override
 
 
 def test_comparison_of_same_clip_hash():
-    result = compare_evaluations(_report(), _report(evaluator="Kabo", overall_verdict="KEEP"))
+    result = compare_evaluations(
+        _report(),
+        _report(evaluator="Kabo", overall_verdict="KEEP"),
+        current_clips={"clip-01": {"sha256": "a" * 64, "duration": 5.0}},
+    )
     assert result["clip_id"] == "clip-01"
     assert result["verdicts"] == {"first": "REVISE", "second": "KEEP"}
     assert result["verdict_agreement"] is False
@@ -108,15 +112,18 @@ def test_comparison_of_same_clip_hash():
 
 
 def test_comparison_rejects_different_hash_and_same_evaluator():
+    current = {"clip-01": {"sha256": "a" * 64, "duration": 5.0}}
     with pytest.raises(ValueError, match="different media hashes"):
-        compare_evaluations(_report(), _report(digest="b" * 64))
+        compare_evaluations(_report(), _report(digest="b" * 64), current_clips=current)
     with pytest.raises(ValueError, match="same evaluator"):
-        compare_evaluations(_report(), _report())
+        compare_evaluations(_report(), _report(), current_clips=current)
 
 
 def test_comparison_rejects_malformed_reports():
     with pytest.raises(ValueError, match="malformed"):
-        compare_evaluations(_report(), {"clip_id": "clip-01"})
+        compare_evaluations(
+            _report(), {"clip_id": "clip-01"}, current_clips={"clip-01": {"sha256": "a" * 64, "duration": 5.0}}
+        )
 
 
 def test_compare_rejects_stale_hash():
@@ -169,3 +176,28 @@ def test_prepare_rejects_traversal_absolute_and_unknown_clip_ids(render_campaign
     for bad in ("..\\..\\evil", "../evil", "C:\\temp\\clip", "clip-99", "", ".."):
         with pytest.raises(ValueError):
             prepare_evaluation_package(settings, brief, clip_ids=[bad], root=out_dir / "pkg-root")
+
+
+def test_compare_refuses_when_current_media_is_omitted():
+    with pytest.raises(ValueError, match="current clip inventory is required"):
+        compare_evaluations(_report(), _report(evaluator="Kabo"))
+
+
+def test_compare_rejects_invalid_campaign_metadata():
+    for metadata in ({}, {"clip-01": None}, {"clip-01": {"duration": 5.0}}, {"clip-01": {"sha256": "", "duration": 5.0}}):
+        with pytest.raises(ValueError):
+            compare_evaluations(_report(), _report(evaluator="Kabo"), current_clips=metadata)
+
+
+def test_compare_timestamp_boundaries():
+    current = {"clip-01": {"sha256": "a" * 64, "duration": 5.0}}
+    edge = _report(timestamped_findings=[{"timestamp": 5.0, "finding": "at the end"}])
+    result = compare_evaluations(edge, _report(evaluator="Kabo"), current_clips=current)
+    assert result["clip_id"] == "clip-01"
+    for bad in (5.0001, -0.1, True, float("nan"), float("inf")):
+        with pytest.raises(ValueError):
+            compare_evaluations(
+                _report(timestamped_findings=[{"timestamp": bad, "finding": "bad"}]),
+                _report(evaluator="Kabo"),
+                current_clips=current,
+            )

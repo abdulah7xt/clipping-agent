@@ -369,9 +369,11 @@ def _valid_duration(value: object) -> float | None:
 def compare_evaluations(first: dict, second: dict, *, current_clips: dict[str, dict] | None = None) -> dict:
     """Compare two imported opinions of the SAME current clip hash.
 
-    ``current_clips`` (clip id -> {sha256, duration}) is required to accept a
-    comparison; reports about a previous media version are historical.
+    Current-media validation is mandatory: a comparison without the current
+    clip inventory is refused rather than accepted unverified.
     """
+    if current_clips is None:
+        raise ValueError("current clip inventory is required; refusing to compare without current-media validation")
     for label, report in (("first", first), ("second", second)):
         errors = _structure_errors(report or {})
         if errors:
@@ -383,22 +385,24 @@ def compare_evaluations(first: dict, second: dict, *, current_clips: dict[str, d
     if str(first.get("evaluator", "")).strip().lower() == str(second.get("evaluator", "")).strip().lower():
         raise ValueError("the two reports have the same evaluator identity; a second independent opinion is required")
     clip_id = first.get("clip_id")
-    if current_clips is not None:
-        current = current_clips.get(clip_id)
-        if current is None:
-            raise ValueError(f"no current clip {clip_id!r}; these reports are historical")
-        if str(first.get("clip_sha256", "")).lower() != str(current.get("sha256", "")).lower():
-            raise ValueError("reports describe a previous media version (stale); they are historical, not current")
-        duration = _valid_duration(current.get("duration"))
-        if duration is None:
-            raise ValueError("current clip duration is unavailable; timestamps cannot be validated")
-        for label, report in (("first", first), ("second", second)):
-            for item in report.get("timestamped_findings") or []:
-                stamp = (item or {}).get("timestamp")
-                if isinstance(stamp, bool) or not isinstance(stamp, (int, float)):
-                    raise ValueError(f"{label} report has a non-numeric timestamp {stamp!r}")
-                if not math.isfinite(float(stamp)) or not 0 <= float(stamp) <= duration:
-                    raise ValueError(f"{label} report timestamp {stamp!r} is outside 0-{duration:g}s")
+    current = current_clips.get(clip_id)
+    if not isinstance(current, dict):
+        raise ValueError(f"no current clip {clip_id!r}; these reports are historical")
+    current_hash = current.get("sha256")
+    if not isinstance(current_hash, str) or not current_hash.strip():
+        raise ValueError(f"campaign metadata for {clip_id!r} has no valid media hash; cannot validate reports")
+    if str(first.get("clip_sha256", "")).lower() != current_hash.lower():
+        raise ValueError("reports describe a previous media version (stale); they are historical, not current")
+    duration = _valid_duration(current.get("duration"))
+    if duration is None:
+        raise ValueError("current clip duration is unavailable; timestamps cannot be validated")
+    for label, report in (("first", first), ("second", second)):
+        for item in report.get("timestamped_findings") or []:
+            stamp = (item or {}).get("timestamp")
+            if isinstance(stamp, bool) or not isinstance(stamp, (int, float)):
+                raise ValueError(f"{label} report has a non-numeric timestamp {stamp!r}")
+            if not math.isfinite(float(stamp)) or not 0 <= float(stamp) <= duration:
+                raise ValueError(f"{label} report timestamp {stamp!r} is outside 0-{duration:g}s")
 
     fields = ("hook_assessment", "story_and_pacing", "audio_and_music", "framing")
     comparison: dict = {}

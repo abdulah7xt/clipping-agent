@@ -90,3 +90,11 @@ Nothing on this checklist counts as live social integration; real providers are 
 - Tests: 19 in tests\test_editorial_package.py (traversal, stale hash, invalid durations, out-of-range timestamps, advisory labelling, state preservation).
 - NOT completed: integrated offline review workstation for the acceptance clips, comparative framing previews in a new workspace, and validated human editorial rating import/submission.
 - Weighted completion remains 56/100; the 60% target is not reached (no new category evidence awarded).
+
+## 2026-12-23 - mandatory current-media validation for comparisons (increment 8, partial)
+
+- `compare_evaluations` now REFUSES to run without the current clip inventory; invalid campaign metadata (missing/blank hash, invalid duration) raises a clear ValueError instead of a traceback.
+- Timestamp boundaries tested (exactly at duration accepted; 5.0001, negative, boolean, NaN and infinite rejected), with stale, malformed and duplicate-evaluator handling preserved.
+- 22 tests in tests\test_editorial_package.py.
+- NOT delivered: the integrated offline review workstation for the acceptance clips, comparative framing previews and validated human-rating import.
+- Weighted completion remains 56/100; no category increase is claimed.
