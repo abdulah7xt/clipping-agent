@@ -37,6 +37,7 @@ from .pipeline import PipelineError, run_campaign
 from .platform_export import build_platform_package
 from .render import RenderError
 from .review import review_path, write_review_page
+from .review_session import save_review_session, validate_review_session
 from .select import SelectionError
 from .util import utc_now
 from .workflow import (
@@ -1043,6 +1044,30 @@ def _cmd_storyboard(settings: Settings, brief: CampaignBrief, args: argparse.Nam
     return 0 if built else 1
 
 
+def _cmd_record_review(settings: Settings, brief: CampaignBrief, args: argparse.Namespace) -> int:
+    out_dir = campaign_out_dir(settings, brief.campaign_id)
+    current: dict[str, dict] = {}
+    for clip_json in sorted((out_dir / "clips").glob("*/clip.json")):
+        media_path = clip_json.parent / "clip.mp4"
+        if media_path.is_file():
+            current[clip_json.parent.name] = {
+                "sha256": hashlib.sha256(media_path.read_bytes()).hexdigest()
+            }
+    if not current:
+        raise WorkflowError("No rendered clips found; run the pipeline first.")
+    try:
+        payload = json.loads(Path(args.file).read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise WorkflowError(f"Could not read review session: {exc}") from exc
+    errors = validate_review_session(payload, campaign_id=brief.campaign_id, current_clips=current)
+    if errors:
+        raise WorkflowError("Invalid review session:\n- " + "\n- ".join(errors))
+    path = save_review_session(out_dir, payload)
+    print(f"Review session saved: {path}")
+    print("This is a review record only; approval and publishing state were not changed.")
+    return 0
+
+
 def _cmd_record_ratings(settings: Settings, brief: CampaignBrief, args: argparse.Namespace) -> int:
     out_dir = campaign_out_dir(settings, brief.campaign_id)
     sheet_path = out_dir / "evaluation" / "rating-sheet.json"
@@ -1295,6 +1320,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_ratings.add_argument("brief")
     p_ratings.add_argument("--file", required=True, help="Completed rating-sheet JSON")
 
+    p_review_record = sub.add_parser("record-review", help="Import a downloaded human review session (JSON).")
+    p_review_record.add_argument("brief")
+    p_review_record.add_argument("--file", required=True, help="Review session JSON downloaded from review.html")
+
     p_external = sub.add_parser("import-evaluation", help="Import a third-party AI evaluation report (JSON).")
     p_external.add_argument("brief")
     p_external.add_argument("--file", required=True, help="External evaluation JSON")
@@ -1387,6 +1416,9 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "record-ratings":
             brief, _ = _load(args.brief)
             return _cmd_record_ratings(settings, brief, args)
+        if args.command == "record-review":
+            brief, _ = _load(args.brief)
+            return _cmd_record_review(settings, brief, args)
         if args.command == "import-evaluation":
             brief, _ = _load(args.brief)
             return _cmd_import_evaluation(settings, brief, args)

@@ -98,3 +98,10 @@ Nothing on this checklist counts as live social integration; real providers are 
 - 22 tests in tests\test_editorial_package.py.
 - NOT delivered: the integrated offline review workstation for the acceptance clips, comparative framing previews and validated human-rating import.
 - Weighted completion remains 56/100; no category increase is claimed.
+
+## 2026-12-23 - offline review workstation with persisted review sessions (increment 9)
+
+- New `clipagent/review_session.py` and `record-review <brief> --file <session.json>`: schema-versioned human decisions (KEEP/REJECT/NEEDS_REVISION), notes, reviewer, current-media hash validation, unique append-only storage under `out/<campaign>/review-sessions/`. It never touches approval, rating, evaluator or publishing state.
+- `review.html` now includes a per-clip decision/notes form and a JSON download for the review session, alongside the existing player, captions, validation details, external evaluations, storyboard and selection-rating controls.
+- Real acceptance on a COPIED acceptance-fresh-2 workspace: both clip players present, both review forms present, a session recorded and reloaded/validated, a stale-hash session rejected, and the ORIGINAL campaign's state.json, review.html and both clip hashes unchanged.
+- Weighted completion: 57/100 (human/independent AI evaluation 7/10 for a demonstrated, persisted review workstation on real clips; no credit for external AI evaluations or owner ratings that do not exist).

@@ -253,3 +253,25 @@ def test_review_page_shows_real_storyboard_when_present(single_rendered_campaign
     assert "Storyboard (real frames" in html
     assert 'src="storyboards/clip-01/' in html
     assert "Clip t" in html and "Source t" in html
+
+
+def test_review_page_offers_review_session_export(single_rendered_campaign) -> None:
+    import hashlib
+    import re
+
+    from clipagent.review_session import validate_review_session
+
+    settings, brief, _brief_path, out_dir = _ids(single_rendered_campaign)
+    html = build_review_html(settings, brief, out_dir)
+    assert 'id="download-review"' in html
+    assert 'data-review-clip="clip-01"' in html
+    assert "never approves" in html
+    match = re.search(r'<script type="application/json" id="review-template">(.*?)</script>', html, re.DOTALL)
+    template = json.loads(match.group(1))
+    template["reviewer"] = "Owner"
+    current = {
+        "clip-01": {
+            "sha256": hashlib.sha256((out_dir / "clips" / "clip-01" / "clip.mp4").read_bytes()).hexdigest()
+        }
+    }
+    assert validate_review_session(template, campaign_id=brief.campaign_id, current_clips=current) == []

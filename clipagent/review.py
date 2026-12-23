@@ -283,6 +283,83 @@ def _storyboard_section(out_path: Path, clip_id: str) -> str:
     )
 
 
+REVIEW_DECISIONS = ("KEEP", "REJECT", "NEEDS_REVISION")
+
+
+def _review_form(clip_id: str, digest: str) -> str:
+    options = "".join(f'<option value="{value}">{value}</option>' for value in REVIEW_DECISIONS)
+    return f"""
+<fieldset class="rating" data-review-clip="{_e(clip_id)}">
+  <legend>Human review decision - {_e(clip_id)}</legend>
+  <p class="muted">Current clip SHA-256: <code>{_e(digest)}</code></p>
+  <label class="rating-row"><span>Decision</span>
+    <select data-field="decision"><option value="">-</option>{options}</select>
+    <small>This is a review record only: it never approves, rejects, exports or publishes.</small></label>
+  <label class="rating-row"><span>Notes</span>
+    <textarea data-field="notes" maxlength="2000" rows="2" placeholder="What should change?"></textarea></label>
+</fieldset>
+"""
+
+
+def _review_export_section(campaign_id: str, clips: list[tuple[str, str]]) -> str:
+    template = {
+        "schema_version": 1,
+        "campaign_id": campaign_id,
+        "reviewer": "",
+        "clips": [
+            {"clip_id": clip_id, "clip_sha256": digest, "decision": None, "notes": ""}
+            for clip_id, digest in clips
+        ],
+    }
+    return f"""
+<section class="rating-export">
+  <h2>Save your review session</h2>
+  <p>Decisions are optional and are stored separately from approval state.</p>
+  <p><label>Reviewer <input id="reviewer-name" type="text" maxlength="80" placeholder="Your name"></label></p>
+  <p><button id="download-review" type="button">Download review session (JSON)</button>
+     <span id="review-status" class="muted"></span></p>
+  <p class="muted">Import it:
+     <code>python -m clipagent record-review &lt;brief&gt; --file review-session.json</code></p>
+</section>
+<script type="application/json" id="review-template">{_json_for_html(template)}</script>
+<script>
+(function () {{
+  var templateElement = document.getElementById('review-template');
+  var button = document.getElementById('download-review');
+  if (!templateElement || !button) {{ return; }}
+  button.addEventListener('click', function () {{
+    var payload = JSON.parse(templateElement.textContent);
+    var reviewer = document.getElementById('reviewer-name');
+    payload.reviewer = reviewer ? reviewer.value.trim() : '';
+    var forms = {{}};
+    Array.prototype.forEach.call(document.querySelectorAll('[data-review-clip]'), function (node) {{
+      forms[node.getAttribute('data-review-clip')] = node;
+    }});
+    payload.clips.forEach(function (item) {{
+      var root = forms[item.clip_id];
+      if (!root) {{ return; }}
+      var decision = root.querySelector('select[data-field="decision"]');
+      item.decision = decision && decision.value !== '' ? decision.value : null;
+      var notes = root.querySelector('textarea[data-field="notes"]');
+      item.notes = notes ? notes.value.slice(0, 2000) : '';
+    }});
+    var blob = new Blob([JSON.stringify(payload, null, 2)], {{ type: 'application/json' }});
+    var url = URL.createObjectURL(blob);
+    var link = document.createElement('a');
+    link.href = url;
+    link.download = 'review-session.json';
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
+    var status = document.getElementById('review-status');
+    if (status) {{ status.textContent = 'Downloaded review-session.json.'; }}
+  }});
+}})();
+</script>
+"""
+
+
 def build_review_html(
     settings: Settings,
     brief: CampaignBrief,
@@ -366,6 +443,7 @@ def build_review_html(
             clip_ids.append(cid)
     if not clip_ids:
         cards.append("<p>No clips have been rendered yet. Run <code>python -m clipagent run " + _e(brief_cmd) + "</code>.</p>")
+    review_forms: list[tuple[str, str]] = []
 
     for clip_id in clip_ids:
         clip_dir = out_path / "clips" / clip_id
@@ -382,6 +460,9 @@ def build_review_html(
         provenance = render.get("subtitle_provenance") or {}
         source_label = str(source.get("campaign_relative") or Path(str(source.get("path") or "")).name or "unknown")
         video_src = f"clips/{clip_id}/clip.mp4"
+        clip_digest = _sha256_file(clip_dir / "clip.mp4") if (clip_dir / "clip.mp4").is_file() else ""
+        if clip_digest:
+            review_forms.append((clip_id, clip_digest))
 
         failing = sum(1 for chk in checks if chk.get("status") == "fail")
         warning_count = sum(1 for chk in checks if chk.get("status") == "warn")
@@ -452,6 +533,7 @@ def build_review_html(
       {_rating_form(clip_id, sheet_by_clip[clip_id], clip_report) if clip_id in sheet_by_clip else ""}
       {_external_reports(external_by_clip.get(clip_id) or [])}
       {_storyboard_section(out_path, clip_id)}
+      {_review_form(clip_id, clip_digest) if clip_digest else ""}
     </div>
   </div>
 </article>"""
@@ -502,6 +584,7 @@ def build_review_html(
 {sheet_notice}
 {''.join(cards)}
 {_rating_export_section(sheet) if sheet_valid else ''}
+{_review_export_section(brief.campaign_id, review_forms) if review_forms else ''}
 <p class="muted">Also see <a href="validation_report.md">validation_report.md</a> and <a href="validation_report.json">validation_report.json</a>.</p>
 </body>
 </html>
