@@ -1,6 +1,6 @@
 # clipping-agent
 
-A safe, campaign-driven short-form video clipping agent for Instagram Reels.
+A safe, campaign-driven short-form video clipping agent for TikTok, Instagram Reels and YouTube Shorts (internal preview), plus other vertical/landscape formats. It is topic-agnostic: any campaign brief with authorized footage can be processed.
 
 It reads a YAML/JSON **campaign brief**, uses **only locally supplied, explicitly
 authorized footage**, checks that footage and campaign use against the brief's
@@ -60,7 +60,7 @@ Nothing is ever published automatically. With publishing disabled (the default)
 - Python 3.12+ (tested on 3.12.10)
 - FFmpeg and ffprobe with `libx264` and `libass` (tested with FFmpeg 9.1 on
   Windows and FFmpeg 7.1.6 inside Docker)
-- Optional: a local OpenAI-compatible LLM endpoint (the existing `ai-gateway`)
+- Optional: a local OpenAI-compatible LLM endpoint you explicitly configure via `LLM_BASE_URL`
   and/or local Ollama for generated captions. Without either, deterministic
   caption templates are used.
 - Optional: Docker Desktop with Compose for the containerised workflow

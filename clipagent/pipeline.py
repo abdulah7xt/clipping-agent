@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import shutil
+import uuid
 from pathlib import Path
 
 from .brief import CampaignBrief
@@ -108,6 +109,39 @@ def _review_page(settings: Settings, brief: CampaignBrief, out_dir: Path, brief_
         pass
 
 
+def _archive_outputs(out_dir: Path, paths: list[Path]) -> Path:
+    """Move previous outputs into a unique archive, rolling back on failure.
+
+    Nothing is ever deleted or overwritten: the archive name is unique, an
+    existing archive is never reused, and a failed move restores what was moved.
+    """
+    stamp = utc_now().replace(":", "").replace("-", "")
+    archive = out_dir / "archive" / f"{stamp}-{uuid.uuid4().hex[:8]}"
+    archive.parent.mkdir(parents=True, exist_ok=True)
+    if archive.exists():
+        raise PipelineError(f"archive destination already exists: {archive}")
+    archive.mkdir()
+    state_file = out_dir / "state.json"
+    if state_file.is_file():
+        shutil.copy2(state_file, archive / "state.json")
+    moved: list[tuple[Path, Path]] = []
+    try:
+        for source in paths:
+            destination = archive / source.name
+            if destination.exists():
+                raise PipelineError(f"archive already contains {destination.name}")
+            shutil.move(str(source), str(destination))
+            moved.append((source, destination))
+    except Exception:
+        for source, destination in reversed(moved):
+            try:
+                shutil.move(str(destination), str(source))
+            except OSError:
+                pass
+        raise
+    return archive
+
+
 def run_campaign(
     settings: Settings,
     brief: CampaignBrief,
@@ -117,6 +151,7 @@ def run_campaign(
     use_llm: bool = True,
     transport: Transport | None = None,
     logger: logging.Logger | None = None,
+    new_run: bool = False,
 ) -> dict:
     log = logger or logging.getLogger("clipagent")
     brief_file = Path(brief_path).resolve()
@@ -260,13 +295,20 @@ def run_campaign(
     )
     log.info("clip windows selected", extra={"campaign_id": brief.campaign_id, "windows": len(selections)})
 
-    # 4. Clear generated outputs from any previous run --------------------
-    for stale in (out_dir / "clips", out_dir / "export"):
-        if stale.exists():
-            shutil.rmtree(stale)
+    # 4. Preserve previous outputs - never delete them automatically ----
+    stale = [path for path in (out_dir / "clips", out_dir / "export") if path.exists()]
     stale_zip = out_dir / f"{brief.campaign_id}-export.zip"
     if stale_zip.exists():
-        stale_zip.unlink()
+        stale.append(stale_zip)
+    if stale:
+        if not new_run:
+            raise PipelineError(
+                "Existing outputs at "
+                + ", ".join(str(path) for path in stale)
+                + ". Refusing to overwrite. Re-run with --new-run to archive them first "
+                "(the archive is kept; nothing is deleted)."
+            )
+        _archive_outputs(out_dir, stale)
 
     # 5. Render, caption, record ------------------------------------------
     variations = max(1, int(brief.selection.variations))

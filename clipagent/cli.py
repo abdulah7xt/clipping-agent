@@ -463,6 +463,7 @@ def _cmd_run(settings: Settings, brief: CampaignBrief, brief_path: Path, args: a
         clip_count=args.clips,
         use_llm=not args.no_llm,
         logger=logger,
+        new_run=bool(getattr(args, "new_run", False)),
     )
     if args.json:
         print(json.dumps(result, indent=2, ensure_ascii=False, default=str))
@@ -917,7 +918,7 @@ def _cmd_export(settings: Settings, brief: CampaignBrief, args: argparse.Namespa
     out_dir = campaign_out_dir(settings, brief.campaign_id)
     state = load_state(out_dir, brief.campaign_id)
     clip_ids = args.clip or None
-    result = export_clips(settings, brief, out_dir, state, clip_ids=clip_ids)
+    result = export_clips(settings, brief, out_dir, state, clip_ids=clip_ids, overwrite=args.overwrite_export)
     print(f"Exported {len(result['clips'])} clip(s): {', '.join(result['clips'])}")
     print(f"Package folder: {result['export_dir']}")
     print(f"Zip archive:    {result['zip_path']}")
@@ -1058,6 +1059,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("brief")
     p_run.add_argument("--clips", type=int, default=None, help="Override selection.clip_count for this run")
     p_run.add_argument("--no-llm", action="store_true", help="Skip LLM caption backends; use deterministic templates")
+    p_run.add_argument(
+        "--new-run",
+        action="store_true",
+        help="Archive existing clips/export into out/<campaign>/archive/ before rendering (never deletes them)",
+    )
     p_run.add_argument("--json", action="store_true")
 
     p_validate = sub.add_parser("validate", help="Re-run campaign validation on rendered clips and update state.")
@@ -1114,6 +1120,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_export = sub.add_parser("export", help="Build the draft export package from approved clip(s).")
     p_export.add_argument("brief")
     p_export.add_argument("--clip", action="append", default=[], help="Approved clip id to export (repeatable; default all)")
+    p_export.add_argument(
+        "--overwrite-export",
+        action="store_true",
+        help="Replace an existing export package (default refuses to overwrite)",
+    )
 
     p_platform = sub.add_parser(
         "platform-export", help="Build platform-labelled draft packages (TikTok/Reels/Shorts) from approved clips."

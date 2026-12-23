@@ -1,5 +1,7 @@
 import json
 
+import pytest
+
 from clipagent.extract import extract_requirements, parse_model_json
 
 
@@ -76,3 +78,9 @@ def test_extraction_falls_back_when_backends_fail(settings) -> None:
 
     empty = extract_requirements("   ", settings, transport=boom)
     assert empty["source"] == "none"
+
+@pytest.fixture
+def settings(settings):
+    import dataclasses
+
+    return dataclasses.replace(settings, llm_base_url="http://127.0.0.1:4000/v1")

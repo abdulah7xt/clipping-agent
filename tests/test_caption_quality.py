@@ -156,3 +156,9 @@ def test_all_banned_candidates_fall_back_to_template(settings) -> None:
     assert "robux" not in result.text.casefold()
     assert result.quality.get("fallback") is True
     assert "banned phrase" in result.quality.get("fallback_reason", "")
+
+@pytest.fixture
+def settings(settings):
+    import dataclasses
+
+    return dataclasses.replace(settings, llm_base_url="http://127.0.0.1:4000/v1")

@@ -27,7 +27,7 @@ Legend: COMPLETE / PARTIAL / MISSING / BLOCKED (owner or external) / NOT_ASSESSE
 | Task journal, retries, recovery | COMPLETE | `bridge/manager.py` | transition/recovery/STOP tests | - | none |
 | CLI integration | COMPLETE | `cli.py` | CLI tests | - | none |
 | Real-campaign platform-export smoke | BLOCKED | `spring-launch` legacy campaign | manifest verified earlier | the only approved clip predates the quality gate, so current gates refuse it | none |
-| Documentation and runbooks | PARTIAL | `README.md`, `docs/` | documentation drift tests | README is long; remote `master` is behind the local worktree | YES for push |
+| Documentation and runbooks | PARTIAL | `README.md`, `docs/` | documentation drift tests | README is long; remote master is synchronized at `6e82951` (the workflow draft and stray log stay intentionally uncommitted) | none |
 | Visual-semantic understanding | NOT_ASSESSED | - | - | no approved local vision model |
 | Speech alignment | NOT_ASSESSED | `alignment.py` | cue validation tests | no real transcript |
 

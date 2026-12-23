@@ -1,5 +1,7 @@
 import dataclasses
 
+import pytest
+
 from clipagent.brief import parse_brief_data
 from clipagent.captions import contains_phrase, generate_caption
 
@@ -197,3 +199,9 @@ def test_impossible_length_keeps_phrases_and_warns(settings) -> None:
 def test_phrase_matching_is_case_and_whitespace_insensitive() -> None:
     assert contains_phrase("we are BUILT   for creators!", "Built for creators") is True
     assert contains_phrase("built for creator", "Built for creators") is False
+
+@pytest.fixture
+def settings(settings):
+    import dataclasses
+
+    return dataclasses.replace(settings, llm_base_url="http://127.0.0.1:4000/v1")

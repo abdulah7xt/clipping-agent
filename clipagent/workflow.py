@@ -714,6 +714,7 @@ def export_clips(
     *,
     clip_ids: list[str] | None = None,
     reason: str = "",
+    overwrite: bool = False,
 ) -> dict:
     """Build the ready-to-post draft package (folder + zip) from approved clips."""
     out_path = Path(out_dir).resolve()
@@ -731,6 +732,15 @@ def export_clips(
     _require_quality_ack(out_path, state, targets)
 
     export_dir = out_path / "export"
+    zip_path = out_path / f"{brief.campaign_id}-export.zip"
+    if not overwrite:
+        existing = [path for path in (export_dir, zip_path) if path.exists()]
+        if existing:
+            raise WorkflowError(
+                "Export destination already exists: "
+                + ", ".join(str(path) for path in existing)
+                + ". Move it aside or pass overwrite=True (CLI: --overwrite-export)."
+            )
     if export_dir.exists():
         shutil.rmtree(export_dir)
     export_dir.mkdir(parents=True)
@@ -832,15 +842,23 @@ def _publish_log_path(out_dir: Path) -> Path:
 
 
 def _load_publish_log(out_dir: Path) -> dict:
+    """Fail closed: a corrupt history must never look like a first-time install."""
     path = _publish_log_path(out_dir)
     if not path.is_file():
-        return {"published": {}}
+        return {"published": {}, "exists": False}
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return {"published": {}}
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise WorkflowError(
+            f"Publishing history is unreadable ({path}): {exc}. Refusing to publish. "
+            "Inspect and restore or deliberately move the file; it will not be reset automatically."
+        ) from exc
     if not isinstance(data, dict) or not isinstance(data.get("published"), dict):
-        return {"published": {}}
+        raise WorkflowError(
+            f"Publishing history has an invalid schema ({path}). Refusing to publish. "
+            "Restore it from backup or move it aside deliberately before retrying."
+        )
+    data["exists"] = True
     return data
 
 
@@ -869,14 +887,29 @@ def publish_campaign(
     if dry_run or not ready:
         reasons = ["dry-run requested"] if dry_run else list(missing)
         reason_text = "; ".join(reasons)
-        exported = export_clips(
-            settings,
-            brief,
-            out_path,
-            state,
-            clip_ids=clip_ids,
-            reason=f"Publishing skipped ({reason_text}). Draft export package created instead.",
-        )
+        export_dir = out_path / "export"
+        zip_path = out_path / f"{brief.campaign_id}-export.zip"
+        if export_dir.exists() and zip_path.is_file():
+            # Never overwrite an existing draft package: reuse it instead.
+            exported = {
+                "export_dir": str(export_dir),
+                "zip_path": str(zip_path),
+                "clips": [
+                    clip_id
+                    for clip_id, entry in state.get("clips", {}).items()
+                    if entry.get("export")
+                ],
+                "reason": "existing draft export reused",
+            }
+        else:
+            exported = export_clips(
+                settings,
+                brief,
+                out_path,
+                state,
+                clip_ids=clip_ids,
+                reason=f"Publishing skipped ({reason_text}). Draft export package created instead.",
+            )
         if logger:
             logger.info("publish fell back to export package", extra={"campaign_id": brief.campaign_id, "reasons": reasons})
         return {
@@ -974,7 +1007,7 @@ def publish_campaign(
             "published_at": published_at,
             "campaign_id": brief.campaign_id,
         }
-        _write_json(_publish_log_path(out_path), log)
+        _write_json(_publish_log_path(out_path), {"published": log.get("published") or {}})
         published.append({"clip_id": clip_id, **entry["publish"]})
         state_changed = True
         if logger:

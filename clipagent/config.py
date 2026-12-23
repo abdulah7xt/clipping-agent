@@ -75,7 +75,7 @@ class Settings:
     ffprobe_bin: str
     log_level: str = "INFO"
     # Caption LLM
-    llm_base_url: str = "http://127.0.0.1:4000/v1"
+    llm_base_url: str = ""
     llm_model: str = "free-chat"
     llm_api_key: str = ""
     llm_timeout: float = 60.0
@@ -180,7 +180,7 @@ def load_settings(
         ffmpeg_bin=ffmpeg_bin,
         ffprobe_bin=ffprobe_bin,
         log_level=_clean(env, "LOG_LEVEL", "INFO").upper(),
-        llm_base_url=_clean(env, "LLM_BASE_URL", "http://127.0.0.1:4000/v1").rstrip("/"),
+        llm_base_url=_clean(env, "LLM_BASE_URL", "").rstrip("/"),
         llm_model=_clean(env, "LLM_MODEL", "free-chat"),
         llm_api_key=_clean(env, "LLM_API_KEY", ""),
         llm_timeout=float(_clean(env, "LLM_TIMEOUT", "60")),

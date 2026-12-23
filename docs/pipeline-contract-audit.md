@@ -62,6 +62,8 @@ Method: source inspection of `clipagent/` and `bridge/` imports plus the CLI com
     {"module": "clipagent/validate.py", "consumer": "clipagent/pipeline.py", "status": "WIRED"},
     {"module": "clipagent/quality_assessment.py", "consumer": "clipagent/validate.py", "status": "WIRED"},
     {"module": "clipagent/creative.py", "consumer": "clipagent/pipeline.py", "status": "WIRED"},
+    {"module": "clipagent/motion.py", "consumer": "clipagent/render.py", "status": "WIRED"},
+    {"module": "clipagent/evaluation.py", "consumer": "clipagent/cli.py", "status": "WIRED"},
     {"module": "clipagent/review.py", "consumer": "clipagent/cli.py", "status": "WIRED"},
     {"module": "clipagent/workflow.py", "consumer": "clipagent/pipeline.py", "status": "WIRED"},
     {"module": "clipagent/instagram.py", "consumer": "clipagent/cli.py", "status": "WIRED"},

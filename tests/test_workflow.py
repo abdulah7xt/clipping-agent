@@ -213,8 +213,8 @@ def test_export_requires_approval_and_builds_package(single_rendered_campaign) -
     assert state["clips"]["clip-01"]["export"]["zip"] == str(zip_path)
     assert state["clips"]["clip-01"]["export"]["exported_at"]
 
-    # Re-exporting is allowed and replaces the package cleanly.
-    again = export_clips(settings, brief, out_dir, state, clip_ids=["clip-01"])
+    # Re-exporting requires an explicit overwrite; it never replaces silently.
+    again = export_clips(settings, brief, out_dir, state, clip_ids=["clip-01"], overwrite=True)
     assert again["clips"] == ["clip-01"]
     with zipfile.ZipFile(zip_path) as archive:
         assert archive.testzip() is None
@@ -249,6 +249,10 @@ def test_publish_refused_without_approval_and_falls_back_without_config(single_r
 
     # Even with full credentials, --dry-run never touches the network.
     approve_clips(settings, brief, brief_path, ["clip-01"], accept_quality_review=True)
+    import shutil
+
+    shutil.rmtree(out_dir / "export")
+    (out_dir / "test-camp-export.zip").unlink()
     dry = publish_campaign(ready, brief, out_dir, load_state(out_dir), dry_run=True, http=boom)
     assert dry["mode"] == "export_fallback"
     assert dry["reasons"] == ["dry-run requested"]
@@ -550,3 +554,72 @@ def test_export_requires_recorded_quality_assessment(single_rendered_campaign) -
     state = load_state(out_dir)
     with pytest.raises(WorkflowError, match="no valid quality assessment"):
         export_clips(settings, brief, out_dir, state)
+
+
+def test_publish_log_missing_and_empty_are_distinct(tmp_path) -> None:
+    from clipagent.workflow import _load_publish_log, _publish_log_path
+
+    assert _load_publish_log(tmp_path)["exists"] is False
+    _publish_log_path(tmp_path).write_text('{"published": {}}', encoding="utf-8")
+    data = _load_publish_log(tmp_path)
+    assert data["exists"] is True and data["published"] == {}
+
+
+@pytest.mark.parametrize("content", ["{bad", "[]", '{"published": []}'])
+def test_publish_log_corrupt_fails_closed(tmp_path, content) -> None:
+    from clipagent.workflow import _load_publish_log, _publish_log_path
+
+    _publish_log_path(tmp_path).write_text(content, encoding="utf-8")
+    with pytest.raises(WorkflowError, match="Publishing history"):
+        _load_publish_log(tmp_path)
+
+
+def test_publish_log_unreadable_bytes_fails_closed(tmp_path) -> None:
+    from clipagent.workflow import _load_publish_log, _publish_log_path
+
+    _publish_log_path(tmp_path).write_bytes(b"\xff\xfe\x00")
+    with pytest.raises(WorkflowError, match="Publishing history"):
+        _load_publish_log(tmp_path)
+
+
+def test_export_refuses_existing_destination(single_rendered_campaign) -> None:
+    settings, brief, brief_path, out_dir = _ids(single_rendered_campaign)
+    approve_clips(settings, brief, brief_path, None, accept_quality_review=True)
+    export_clips(settings, brief, out_dir, load_state(out_dir))
+    with pytest.raises(WorkflowError, match="already exists"):
+        export_clips(settings, brief, out_dir, load_state(out_dir))
+    result = export_clips(settings, brief, out_dir, load_state(out_dir), overwrite=True)
+    assert result["clips"]
+
+
+def test_publish_refuses_corrupt_history(single_rendered_campaign, tmp_path) -> None:
+    settings, brief, brief_path, out_dir = _ids(single_rendered_campaign)
+    approve_clips(settings, brief, brief_path, None, accept_quality_review=True)
+    (out_dir / "publish_log.json").write_text("{bad", encoding="utf-8")
+    with pytest.raises(WorkflowError, match="Publishing history"):
+        publish_campaign(ready_settings(tmp_path), brief, out_dir, load_state(out_dir))
+
+
+def test_publish_log_populated_history_is_loaded(tmp_path) -> None:
+    from clipagent.workflow import _load_publish_log, _publish_log_path
+
+    _publish_log_path(tmp_path).write_text(
+        '{"published": {"clip-01": {"media_id": "m1"}}}', encoding="utf-8"
+    )
+    data = _load_publish_log(tmp_path)
+    assert data["exists"] is True
+    assert data["published"]["clip-01"]["media_id"] == "m1"
+
+
+def test_publish_log_unreadable_file_fails_closed(tmp_path, monkeypatch) -> None:
+    from clipagent.workflow import _load_publish_log, _publish_log_path
+
+    path = _publish_log_path(tmp_path)
+    path.write_text('{"published": {}}', encoding="utf-8")
+
+    def broken_read(self, *args, **kwargs):
+        raise OSError("access denied")
+
+    monkeypatch.setattr(type(path), "read_text", broken_read)
+    with pytest.raises(WorkflowError, match="Publishing history"):
+        _load_publish_log(tmp_path)

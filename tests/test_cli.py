@@ -111,7 +111,7 @@ def test_end_to_end_cli_workflow(monkeypatch, tmp_path: Path, make_campaign, cap
     assert "Built for creators" in caption and "#TestTag" in caption and "@test_brand" in caption
     assert not (out_dir / "publish_log.json").exists()
 
-    assert main(["export", str(brief_path)]) == 0
+    assert main(["export", str(brief_path), "--overwrite-export"]) == 0
     assert "Exported 1 clip(s): clip-01" in capsys.readouterr().out
 
     # Re-validation keeps the exported (approved) state.
@@ -167,7 +167,7 @@ def test_cli_new_review_reject_restore_and_caption(monkeypatch, tmp_path: Path, 
 
     assert main(["approve", str(brief_path), "--clip", "clip-01", "--by", "qa", "--accept-quality-review"]) == 0
     assert "Approved: clip-01" in capsys.readouterr().out
-    assert main(["export", str(brief_path)]) == 0
+    assert main(["export", str(brief_path), "--overwrite-export"]) == 0
     assert "Exported 1 clip(s): clip-01" in capsys.readouterr().out
 
 def test_cli_intake_from_local_campaign_file(monkeypatch, tmp_path: Path, capsys) -> None:

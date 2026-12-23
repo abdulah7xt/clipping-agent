@@ -1,7 +1,7 @@
 """Caption generation, quality scoring and manual caption parsing.
 
 Order of attempts:
-  1. OpenAI-compatible chat endpoint (LLM_BASE_URL, e.g. the ai-gateway)
+  1. OpenAI-compatible chat endpoint (LLM_BASE_URL, only when explicitly configured)
   2. Direct local Ollama endpoint (OLLAMA_BASE_URL)
   3. Deterministic campaign templates
 

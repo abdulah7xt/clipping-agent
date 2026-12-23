@@ -1,0 +1,44 @@
+# Roadmap
+
+Ordered remaining work. Dependencies are listed; owner-gated items are marked.
+
+## 1. Evidence for selection quality (next)
+Collect human ratings with `python -m clipagent evaluate <brief>` on real
+candidates, then tune interest weights **only** against those ratings.
+Depends on: nothing. Owner action: rate the shortlist.
+
+## 2. Speech-based moments and captions
+Validate the installed faster-whisper tiny model on a short speech clip the
+owner owns, then use the transcript for moment selection and accurate captions.
+Depends on: a speech-containing authorized clip. Owner-gated: no new models.
+
+## 3. Reframing decision
+Decide the per-content strategy (crop vs blur-pad vs motion-guided) after human
+inspection of the comparison artifacts. Subject tracking remains unimplemented.
+
+## 4. Automatic media correction
+Extend deterministic corrections (re-encode, audio normalization, caption
+margin) within the manager retry/journal model. Depends on: quality-gate
+diagnostics.
+
+## 5. Provider connections
+Real OAuth/app registration/account linking for YouTube/Instagram/TikTok.
+**Owner approval required**; platform eligibility (e.g. TikTok internal-use
+policy) must be resolved first. Mock contracts already exist.
+
+## 6. Live publishing and scheduling
+Per-post owner approval of asset hash, account, caption, privacy and timing.
+**Owner approval required.** Depends on: provider connections.
+
+## 13. Analytics and learning
+Ingest genuine aggregate metrics, evaluate with holdout/uncertainty and roll back
+degrading changes. **Owner approval required** for API scopes and data access.
+
+## 8. Documentation and CI
+Fill remaining documentation gaps (this batch adds operations/testing/decisions/
+roadmap), keep the checklist authoritative, and decide whether to enable the
+draft GitHub Actions workflow. **Owner approval required** for any hosted CI cost.
+
+## 9. Release packaging
+Produce a reproducible Desktop release package for platform drafts after the
+above quality steps.
