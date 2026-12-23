@@ -292,9 +292,7 @@ def build_review_html(
                     "sha256": _sha256_file(media_file),
                     "duration": float((meta.get("media") or {}).get("duration") or 0.0),
                 }
-    external_by_clip = load_external_evaluations(
-        out_path, current_clips if current_clips else None
-    )
+    external_by_clip = load_external_evaluations(out_path, current_clips)
     known_clip_ids = set(clips_state) | {
         path.parent.name for path in (out_path / "clips").glob("*/clip.json")
     }
@@ -322,6 +320,13 @@ def build_review_html(
             '<p class="muted">No rating sheet yet. Create one with '
             "<code>python -m clipagent evaluate &lt;brief&gt;</code>, then refresh this page "
             "(<code>python -m clipagent review &lt;brief&gt;</code>).</p>"
+        )
+    unparseable = external_by_clip.get("_unparseable") or []
+    if unparseable:
+        sheet_notice += (
+            '<p class="fail">Unparseable external evaluation file(s), not attached to any clip: '
+            + _e(", ".join(str(item.get("file")) for item in unparseable))
+            + "</p>"
         )
 
     clip_ids = list(clips_state.keys())

@@ -6,6 +6,8 @@ import hashlib
 import json
 from pathlib import Path
 
+import pytest
+
 from clipagent.external_eval import (
     load_external_evaluations,
     save_external_evaluation,
@@ -118,3 +120,77 @@ def test_import_never_touches_campaign_state(tmp_path: Path):
     save_external_evaluation(tmp_path, _payload(known["clip-01"]["sha256"]))
     assert state.read_bytes() == before
     assert not (tmp_path / "publish_log.json").exists()
+
+
+def _valid_report(digest: str, **overrides) -> dict:
+    return _payload(digest, **overrides)
+
+
+def test_empty_current_clip_mapping_marks_reports_unmatched(tmp_path: Path):
+    known = _known(tmp_path)
+    save_external_evaluation(tmp_path, _valid_report(known["clip-01"]["sha256"]))
+    grouped = load_external_evaluations(tmp_path, {})
+    assert grouped["clip-01"][0]["_status"] == "unmatched"
+
+
+def test_missing_one_current_clip_marks_only_that_report_unmatched(tmp_path: Path):
+    known = _known(tmp_path)
+    save_external_evaluation(tmp_path, _valid_report(known["clip-01"]["sha256"]))
+    save_external_evaluation(tmp_path, _valid_report(known["clip-01"]["sha256"], clip_id="clip-02"))
+    grouped = load_external_evaluations(tmp_path, known)
+    assert grouped["clip-01"][0]["_status"] == "current"
+    assert grouped["clip-02"][0]["_status"] == "unmatched"
+
+
+def test_changed_media_is_stale_and_original_file_is_kept(tmp_path: Path):
+    known = _known(tmp_path)
+    path = save_external_evaluation(tmp_path, _valid_report(known["clip-01"]["sha256"]))
+    grouped = load_external_evaluations(tmp_path, {"clip-01": {"sha256": "f" * 64, "duration": 5.0}})
+    assert grouped["clip-01"][0]["_status"] == "stale"
+    assert path.is_file()
+
+
+def test_matching_media_is_current(tmp_path: Path):
+    known = _known(tmp_path)
+    save_external_evaluation(tmp_path, _valid_report(known["clip-01"]["sha256"]))
+    grouped = load_external_evaluations(tmp_path, known)
+    assert grouped["clip-01"][0]["_status"] == "current"
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"evaluated_at": "not-a-date"},
+        {"clip_sha256": "xyz"},
+        {"timestamped_findings": [{"timestamp": "1", "finding": "x"}]},
+        {"timestamped_findings": [{"timestamp": 1.0, "finding": "x", "severity": "huge"}]},
+        {"suggested_changes": []},
+        {"confidence": "certain"},
+        {"overall_verdict": "MAYBE"},
+        {"hook_assessment": ""},
+    ],
+)
+def test_malformed_stored_reports_are_invalid(tmp_path: Path, override):
+    known = _known(tmp_path)
+    save_external_evaluation(tmp_path, _valid_report(known["clip-01"]["sha256"], **override))
+    grouped = load_external_evaluations(tmp_path, known)
+    assert grouped["clip-01"][0]["_status"] == "invalid"
+
+
+def test_timestamp_outside_current_duration_is_invalid(tmp_path: Path):
+    known = _known(tmp_path)
+    save_external_evaluation(
+        tmp_path, _valid_report(known["clip-01"]["sha256"], timestamped_findings=[{"timestamp": 9.0, "finding": "late"}])
+    )
+    grouped = load_external_evaluations(tmp_path, known)
+    assert grouped["clip-01"][0]["_status"] == "invalid"
+    assert "outside" in grouped["clip-01"][0]["_status_reason"]
+
+
+def test_corrupt_json_is_diagnosed_not_assigned(tmp_path: Path):
+    folder = tmp_path / "external-evaluations"
+    folder.mkdir(parents=True)
+    (folder / "broken.json").write_text("{not json", encoding="utf-8")
+    grouped = load_external_evaluations(tmp_path, {})
+    assert "broken.json" in grouped["_unparseable"][0]["file"]
+    assert "clip-01" not in grouped

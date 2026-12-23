@@ -59,3 +59,10 @@ Nothing on this checklist counts as live social integration; real providers are 
 - Regression tests cover a campaign rerun with changed clip bytes (stale), structural invalidity, and preservation of the stored report; importing/displaying reports still never changes campaign or approval state.
 - NOT completed in this increment: frame/contact-sheet storyboards in the review page, the editorial evidence timeline, the evaluation-package generator, and the isolated acceptance-fresh-2 editorial folder.
 - Weighted completion remains 54/100 - no category gained enough verified evidence to change it.
+
+## 2026-12-23 - evaluation integrity completion (increment 4, partial)
+
+- `load_external_evaluations` now always compares against the current clip mapping (an explicit empty mapping yields UNMATCHED), performs complete structural validation independently of media, validates finding timestamps against the current clip duration, and reports unparseable JSON under a separate `_unparseable` diagnostic instead of attaching it to a clip.
+- Statuses are CURRENT, STALE, INVALID and UNMATCHED; historical files are never deleted and all reports remain labelled opinions. Regression tests cover empty/partial mappings, changed bytes, matching hash, malformed fields, invalid date/digest/findings/severity, missing suggested changes, invalid confidence/verdict, out-of-duration timestamps and corrupt JSON; campaign/approval state is untouched.
+- NOT completed in this increment: frame/contact-sheet storyboards in review, the editorial evidence timeline, the `prepare-evaluation` package generator, extended editorial rating artifact, the isolated acceptance-fresh-2 evaluation package and review page.
+- Weighted completion remains 54/100.
