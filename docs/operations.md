@@ -61,12 +61,26 @@ A campaign rerun **refuses** to overwrite existing `clips/`/`export/`. Use
 
 - Explicit track: `audio.music: ../music/track.mp3` (relative to the brief folder).
 - Automatic local music: `audio.auto_music: true` plus `audio.music_library: <folder>`.
-  The folder must contain a `LICENSES.json` object mapping each track filename to
-  its documented usage rights. Only files present in both the manifest and the
-  folder are eligible; selection is deterministic per campaign ID.
-- No track is ever downloaded or assumed licensed. If no eligible track exists,
-  rendering continues without music and the reason is recorded in `clip.json`
-  (`render.music_selection.fallback_reason`).
+  The folder must contain `LICENSES.json` in this schema:
+
+  ```json
+  {"version": 1, "tracks": {"track.mp3": {"status": "permitted", "rights": "CC0 - owner"}}}
+  ```
+
+- Only entries with `status: "permitted"` and a non-empty `rights` string are
+  eligible. The file must exist inside the library with a supported audio
+  extension (`.mp3`, `.wav`, `.m4a`, `.aac`, `.ogg`, `.flac`). Prohibited or
+  unknown rights, malformed entries, `../` or absolute paths, `LICENSES.json`
+  itself and non-audio files are rejected with a recorded reason.
+- Migration from the old flat map: the previous
+  `{"track.mp3": "rights text"}` form is now rejected. Wrap each entry as
+  `{"status": "permitted", "rights": "<same text>"}` and add `"version": 1` and
+  `"tracks"`.
+- Selection is deterministic per campaign ID among eligible tracks. If none are
+  eligible, rendering continues without music and the reason is recorded in
+  `clip.json` (`render.music_selection.fallback_reason`).
+- The software validates the declaration's shape, **not its truth**: the owner
+  is responsible for the stated rights.
 - `audio.music_volume` keeps music subordinate (default 0.25) and the mix passes
   through `alimiter=limit=0.95` to prevent clipping.
 - Speech-aware ducking is **not applied**: reliable speech intervals are not

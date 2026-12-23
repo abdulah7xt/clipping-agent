@@ -33,6 +33,9 @@ from .util import utc_now
 from .validate import validate_campaign, write_reports
 from .workflow import campaign_out_dir, save_state, state_from_report
 
+MUSIC_MANIFEST_VERSION = 1
+SUPPORTED_AUDIO_SUFFIXES = {".mp3", ".wav", ".m4a", ".aac", ".ogg", ".flac"}
+
 
 class PipelineError(RuntimeError):
     """Raised when the pipeline cannot produce clips (with an actionable message)."""
@@ -171,17 +174,58 @@ def _resolve_music(brief: CampaignBrief, campaign_dir: Path) -> tuple[Path | Non
     except (OSError, json.JSONDecodeError) as exc:
         selection["fallback_reason"] = f"music license manifest unreadable: {exc}"
         return None, selection["fallback_reason"], selection
-    if not isinstance(manifest, dict) or not manifest:
-        selection["fallback_reason"] = "music license manifest is empty or invalid"
+    version = manifest.get("version") if isinstance(manifest, dict) else None
+    if (
+        not isinstance(manifest, dict)
+        or isinstance(version, bool)
+        or version != MUSIC_MANIFEST_VERSION
+        or not isinstance(manifest.get("tracks"), dict)
+    ):
+        selection["fallback_reason"] = (
+            f'music license manifest must be {{"version": {MUSIC_MANIFEST_VERSION}, "tracks": {{...}}}}; '
+            "see docs/operations.md for migration"
+        )
         return None, selection["fallback_reason"], selection
-    eligible = sorted(name for name in manifest if (library / name).is_file())
+    root = library.resolve()
+    eligible: list[tuple[str, Path, dict]] = []
+    rejected: dict[str, str] = {}
+    for name, entry in sorted(manifest["tracks"].items()):
+        reason = None
+        if (
+            not isinstance(name, str)
+            or not name
+            or "/" in name
+            or "\\" in name
+            or Path(name).name != name
+            or name in {".", "..", "LICENSES.json"}
+        ):
+            reason = "invalid track name"
+        elif not isinstance(entry, dict):
+            reason = "entry must be an object"
+        elif entry.get("status") != "permitted":
+            reason = f"status {entry.get('status')!r} is not 'permitted'"
+        elif not isinstance(entry.get("rights"), str) or not entry["rights"].strip():
+            reason = "missing rights declaration"
+        else:
+            path = (library / name).resolve()
+            if path != root and root not in path.parents:
+                reason = "path escapes the music library"
+            elif not path.is_file():
+                reason = "file is missing"
+            elif path.suffix.lower() not in SUPPORTED_AUDIO_SUFFIXES:
+                reason = f"unsupported file type {path.suffix!r}"
+            else:
+                eligible.append((name, path, entry))
+        if reason:
+            rejected[name] = reason
+    selection["rejected"] = rejected
     if not eligible:
         selection["fallback_reason"] = "no eligible licensed track in the music library"
         return None, selection["fallback_reason"], selection
     index = int(hashlib.sha256(brief.campaign_id.encode("utf-8")).hexdigest(), 16) % len(eligible)
-    track = eligible[index]
-    selection.update({"track": track, "rights": manifest[track]})
-    return library / track, None, selection
+    name, path, entry = eligible[index]
+    selection.update({"track": name, "rights": entry["rights"], "manifest_version": MUSIC_MANIFEST_VERSION})
+    return path, None, selection
 
 
 def run_campaign(
