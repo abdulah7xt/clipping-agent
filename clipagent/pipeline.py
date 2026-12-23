@@ -12,7 +12,7 @@ from pathlib import Path
 from .brief import CampaignBrief
 from .captions import Transport, generate_caption
 from .config import Settings
-from .creative import beat_sheet, caption_checks, hook_candidates, hook_variants_from_caption, rank_hooks
+from .creative import beat_sheet, caption_checks, rank_hook_proposals
 from .alignment import ensure_phrase_duration, validate_cues
 from .footage import discover_footage, ingest_manifest, save_manifest
 from .media import MediaError, probe
@@ -62,13 +62,7 @@ def _creative_review(brief: CampaignBrief, caption, cues, subtitle_source: str) 
         topic = brief.mandatory_phrases[0]
     # Content-grounded hooks come first: they quote the approved clip text.
     # Formula hooks are generic fallbacks and are used only after them.
-    content_hooks = [
-        {**item, "source": "caption"} for item in rank_hooks(hook_variants_from_caption(caption.text))
-    ]
-    formula_hooks = [
-        {**item, "source": "formula"} for item in rank_hooks(hook_candidates(topic, limit=3))
-    ]
-    ranked_hooks = (content_hooks + formula_hooks)[:3]
+    ranked_hooks = rank_hook_proposals(topic, caption.text, limit=3)
 
     platform_checks: dict[str, dict] = {}
     for channel in brief.footage.usage_rules.allowed_channels or ["generic"]:
@@ -95,6 +89,7 @@ def _creative_review(brief: CampaignBrief, caption, cues, subtitle_source: str) 
     return {
         "topic": topic,
         "hook_candidates": ranked_hooks,
+        "hook_evidence": [hook.get("provenance") for hook in ranked_hooks],
         "caption_checks": platform_checks,
         "caption_checks_note": "Local approximations of platform limits; recheck them before posting.",
         "beat_sheet": beat_record,

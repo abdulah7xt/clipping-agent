@@ -40,3 +40,9 @@ Legend: COMPLETE / PARTIAL / MISSING / BLOCKED (owner or external) / NOT_ASSESSE
 4. Owner approves a source-synchronization plan for the remote repository.
 
 Nothing on this checklist counts as live social integration; real providers are `NOT_CONNECTED`.
+
+## 2026-12-23 - hook evidence, pacing and fresh-topic acceptance
+
+- Hooks now carry provenance (`source`, `evidence`, `verification`, `unsupported_claims`, `reason`). Caption or campaign-title evidence never proves a visual event; unsupported claims are downgraded. Visual-semantic understanding remains NOT_ASSESSED.
+- Pacing: windows denser than 4 cuts/s receive a bounded penalty (over-fragmentation).
+- Fresh-topic acceptance: one `Get-Random` draw over cooking/science/nature/travel/sports/history/technology chose **science**. The only authorized local footage is Roblox gameplay, which does not depict science. The campaign is **BLOCKED** for lack of a matching authorized source; the topic was not rerolled and no footage was downloaded.

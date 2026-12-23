@@ -169,3 +169,38 @@ def test_creative_module_has_no_network_imports():
     source = (ROOT / "clipagent" / "creative.py").read_text(encoding="utf-8")
     for forbidden in ("import requests", "import urllib", "import httpx", "import socket", "import subprocess"):
         assert forbidden not in source
+
+
+def test_hook_provenance_marks_title_only_claims():
+    prov = creative.hook_provenance(
+        "Everything you know about ForgeGUI MCP Showcase is wrong",
+        caption="we built a Roblox game",
+        topic="ForgeGUI MCP Showcase",
+    )
+    assert prov["source"] == "template"
+    assert prov["verification"] == "topic_only"
+    assert prov["evidence"] == "ForgeGUI MCP Showcase"
+    assert "does not establish" in prov["reason"]
+
+
+def test_hook_provenance_caption_is_not_visual_proof():
+    caption = "me and bro built Titan Slayers, a Roblox game, with ForgeGUI MCP."
+    hook = creative.hook_variants_from_caption(caption)[0]
+    prov = creative.hook_provenance(hook, caption=caption, topic="Titan Slayers")
+    assert prov["source"] == "caption"
+    assert prov["verification"] == "caption_backed_visual_unverified"
+    assert "does not prove a visual event" in prov["reason"]
+
+
+def test_hook_provenance_flags_invented_number():
+    prov = creative.hook_provenance("I lost $18,000", caption="we built a game", topic="game")
+    assert any(claim.startswith("numbers:") for claim in prov["unsupported_claims"])
+    assert prov["verification"] == "unsupported_claim"
+
+
+def test_rank_hook_proposals_prefers_supported_and_has_neutral_fallback():
+    props = creative.rank_hook_proposals("ForgeGUI MCP Showcase", "we built a Roblox game with ForgeGUI MCP")
+    assert props
+    assert props[0]["provenance"]["verification"] != "unsupported_claim"
+    fallback = creative.rank_hook_proposals("", "")
+    assert fallback[0]["source"] == "neutral_fallback"

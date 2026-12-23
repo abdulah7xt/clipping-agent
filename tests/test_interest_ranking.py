@@ -146,3 +146,13 @@ def test_similarity_helper_bounds():
     assert _similarity((1, 2, 3), (9, 9, 9)) == 0.0
     assert _signature(_report(_even(0, 4, 5.0)), 0, 4)
     assert _signature(None, 0, 4) is None
+
+
+def test_pacing_penalty_is_bounded():
+    from clipagent.select import _pacing_penalty
+
+    assert _pacing_penalty(10, 4.0) == (0.0, "")
+    penalty, note = _pacing_penalty(32, 4.0)
+    assert penalty < 0 and "over-fragmented" in note
+    assert _pacing_penalty(1000, 4.0)[0] == -6.0
+    assert _pacing_penalty(5, 0.0) == (0.0, "")

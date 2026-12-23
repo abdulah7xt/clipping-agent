@@ -50,6 +50,17 @@ INTEREST_SCORE_WEIGHT = 6.0
 TECHNICAL_SCORE_WEIGHT = 3.0
 
 
+def _pacing_penalty(cut_count: int, duration: float) -> tuple[float, str]:
+    """Too many cuts per second reads as noise, not interest."""
+    if duration <= 0:
+        return 0.0, ""
+    cuts_per_second = cut_count / duration
+    if cuts_per_second <= 4.0:
+        return 0.0, ""
+    penalty = -min(6.0, (cuts_per_second - 4.0) * 2.0)
+    return penalty, f"over-fragmented ({cuts_per_second:.1f} cuts/s)"
+
+
 def _clamp01(value: float) -> float:
     return max(0.0, min(1.0, value))
 
@@ -190,8 +201,12 @@ def select_clips(
         # Starting on a scene cut avoids clipping mid-action; it outweighs one
         # extra mid-window cut so selected clips open cleanly.
         score = 2.0 * len(inner) + (2.5 if on_cut else 0.0) + (0.5 if start <= 0.05 else 0.0)
+        pacing_penalty, pacing_note = _pacing_penalty(len(inner), target)
+        score += pacing_penalty
         parts = []
         parts.append(f"{len(inner)} scene change(s) inside")
+        if pacing_note:
+            parts.append(pacing_note)
         if on_cut:
             parts.append("starts on a scene cut")
         if start <= 0.05:

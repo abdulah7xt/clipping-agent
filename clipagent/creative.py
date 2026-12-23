@@ -533,3 +533,86 @@ def detect_ai_tells(text: str) -> dict:
         "tells": tells,
         "caveat": "Local heuristics only; not a detector API and not an 'undetectable' claim.",
     }
+
+
+UNSUPPORTED_CLAIM_WORDS = (
+    "surprising", "funny", "impressive", "rare", "mistake", "lost", "nobody",
+    "secret", "never", "shocking", "insane", "impossible", "failed",
+)
+
+
+def hook_provenance(hook: str, *, caption: str, topic: str) -> dict:
+    """Trace a hook's wording and whether local evidence backs its claims.
+
+    A caption or title never proves a visual event; that stays unverified.
+    """
+    lowered = hook.lower()
+    caption_lower = caption.lower()
+    unsupported = [
+        word for word in UNSUPPORTED_CLAIM_WORDS if word in lowered and word not in caption_lower
+    ]
+    hook_numbers = set(re.findall(r"\d[\d,.]*", hook))
+    caption_numbers = set(re.findall(r"\d[\d,.]*", caption))
+    invented = sorted(hook_numbers - caption_numbers)
+    if invented:
+        unsupported.append("numbers:" + ",".join(invented))
+    if hook in hook_variants_from_caption(caption, limit=99):
+        source, evidence = "caption", hook
+        verification = "unsupported_claim" if unsupported else "caption_backed_visual_unverified"
+        reason = "The caption supports the wording; it does not prove a visual event."
+    elif hook in hook_candidates(topic, limit=99):
+        source, evidence = "template", topic
+        verification = "unsupported_claim" if unsupported else "topic_only"
+        reason = "Filled from the campaign topic, which does not establish a specific event."
+    else:
+        source, evidence = "unknown", ""
+        verification = "unverified"
+        reason = "Wording could not be traced to a local source."
+    if unsupported:
+        verification = "unsupported_claim"
+        reason = "The wording makes claims that the available local evidence does not support."
+    return {
+        "hook": hook,
+        "source": source,
+        "evidence": evidence,
+        "verification": verification,
+        "unsupported_claims": unsupported,
+        "reason": reason,
+    }
+
+
+def rank_hook_proposals(topic: str, caption: str, *, limit: int = 3) -> list[dict]:
+    """Rank hooks by supported evidence first, then source, then heuristic score."""
+    hooks = [*hook_variants_from_caption(caption), *hook_candidates(topic, limit=3)]
+    source_rank = {"caption": 0, "template": 1}
+    proposals: list[dict] = []
+    for hook in hooks:
+        scored = score_hook(hook)
+        provenance = hook_provenance(hook, caption=caption, topic=topic)
+        proposals.append({**scored, "source": provenance["source"], "provenance": provenance})
+    proposals.sort(
+        key=lambda item: (
+            item["provenance"]["verification"] == "unsupported_claim",
+            source_rank.get(item["source"], 2),
+            -item["score"],
+        )
+    )
+    if not proposals or all(item["provenance"]["verification"] == "unsupported_claim" for item in proposals):
+        neutral = topic.strip() or "Clip preview"
+        scored = score_hook(neutral)
+        proposals.insert(
+            0,
+            {
+                **scored,
+                "source": "neutral_fallback",
+                "provenance": {
+                    "hook": neutral,
+                    "source": "neutral_fallback",
+                    "evidence": "",
+                    "verification": "neutral",
+                    "unsupported_claims": [],
+                    "reason": "No supported hook was available; using a neutral topic line.",
+                },
+            },
+        )
+    return proposals[:limit]
