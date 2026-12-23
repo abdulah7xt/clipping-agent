@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 import shutil
 import uuid
@@ -208,6 +209,17 @@ def _sanitized_metadata(clip_id: str, meta: dict, digest: str) -> dict:
     }
 
 
+def _safe_clip_id(clip_id: str, inventory: dict) -> str:
+    """Reject unknown IDs and anything that is not a plain filename component."""
+    if not isinstance(clip_id, str) or not clip_id or clip_id in {".", ".."}:
+        raise ValueError(f"invalid clip id {clip_id!r}")
+    if "/" in clip_id or "\\" in clip_id or Path(clip_id).is_absolute() or Path(clip_id).name != clip_id:
+        raise ValueError(f"unsafe clip id {clip_id!r}: path separators and traversal are rejected")
+    if clip_id not in inventory:
+        raise ValueError(f"unknown clip id {clip_id!r}: not in the current campaign")
+    return clip_id
+
+
 def prepare_evaluation_package(
     settings: Settings,
     brief: CampaignBrief,
@@ -218,7 +230,9 @@ def prepare_evaluation_package(
     """Create one unique, non-overwriting evaluation package and return its path."""
     out_dir = campaign_out_dir(settings, brief.campaign_id)
     state = load_state(out_dir, brief.campaign_id)
-    targets = clip_ids or list(state.get("clips") or {})
+    inventory = state.get("clips") or {}
+    requested = clip_ids if clip_ids is not None else list(inventory)
+    targets = [_safe_clip_id(clip_id, inventory) for clip_id in requested]
     if not targets:
         raise ValueError("no clips found; run the pipeline first")
     clips = []
@@ -343,8 +357,21 @@ def _tokens(text: str) -> set[str]:
     return {word for word in re.findall(r"[a-z]{4,}", str(text or "").lower())}
 
 
-def compare_evaluations(first: dict, second: dict) -> dict:
-    """Compare two imported opinions of the SAME current clip hash."""
+def _valid_duration(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    number = float(value)
+    if not math.isfinite(number) or number <= 0:
+        return None
+    return number
+
+
+def compare_evaluations(first: dict, second: dict, *, current_clips: dict[str, dict] | None = None) -> dict:
+    """Compare two imported opinions of the SAME current clip hash.
+
+    ``current_clips`` (clip id -> {sha256, duration}) is required to accept a
+    comparison; reports about a previous media version are historical.
+    """
     for label, report in (("first", first), ("second", second)):
         errors = _structure_errors(report or {})
         if errors:
@@ -355,17 +382,41 @@ def compare_evaluations(first: dict, second: dict) -> dict:
         raise ValueError("reports refer to different media hashes; compare only evaluations of the same current clip")
     if str(first.get("evaluator", "")).strip().lower() == str(second.get("evaluator", "")).strip().lower():
         raise ValueError("the two reports have the same evaluator identity; a second independent opinion is required")
+    clip_id = first.get("clip_id")
+    if current_clips is not None:
+        current = current_clips.get(clip_id)
+        if current is None:
+            raise ValueError(f"no current clip {clip_id!r}; these reports are historical")
+        if str(first.get("clip_sha256", "")).lower() != str(current.get("sha256", "")).lower():
+            raise ValueError("reports describe a previous media version (stale); they are historical, not current")
+        duration = _valid_duration(current.get("duration"))
+        if duration is None:
+            raise ValueError("current clip duration is unavailable; timestamps cannot be validated")
+        for label, report in (("first", first), ("second", second)):
+            for item in report.get("timestamped_findings") or []:
+                stamp = (item or {}).get("timestamp")
+                if isinstance(stamp, bool) or not isinstance(stamp, (int, float)):
+                    raise ValueError(f"{label} report has a non-numeric timestamp {stamp!r}")
+                if not math.isfinite(float(stamp)) or not 0 <= float(stamp) <= duration:
+                    raise ValueError(f"{label} report timestamp {stamp!r} is outside 0-{duration:g}s")
 
     fields = ("hook_assessment", "story_and_pacing", "audio_and_music", "framing")
     comparison: dict = {}
     for field_name in fields:
         left, right = _tokens(first.get(field_name)), _tokens(second.get(field_name))
         if not left or not right:
-            relation = "UNKNOWN"
+            advisory = "UNKNOWN"
+            overlap = None
         else:
-            overlap = len(left & right) / len(left | right)
-            relation = "AGREE" if overlap >= 0.3 else "DIFFER"
-        comparison[field_name] = {"first": first.get(field_name), "second": second.get(field_name), "relation": relation}
+            overlap = round(len(left & right) / len(left | right), 4)
+            advisory = "ADVISORY_OVERLAP" if overlap >= 0.3 else "ADVISORY_DIVERGENCE"
+        comparison[field_name] = {
+            "first": first.get(field_name),
+            "second": second.get(field_name),
+            "lexical_overlap": overlap,
+            "lexical_overlap_advisory": advisory,
+            "agreement_is_advisory": True,
+        }
     verdicts = {"first": first.get("overall_verdict"), "second": second.get("overall_verdict")}
     return {
         "clip_id": first.get("clip_id"),
@@ -385,7 +436,9 @@ def compare_evaluations(first: dict, second: dict) -> dict:
             "second": second.get("suggested_changes") or [],
         },
         "human_inspection_needed": [
-            field_name for field_name, value in comparison.items() if value["relation"] != "AGREE"
+            field_name
+            for field_name, value in comparison.items()
+            if value["lexical_overlap_advisory"] != "ADVISORY_OVERLAP"
         ],
-        "note": "Opinions only - no averaged score and no effect on approval or publishing.",
+        "note": "Opinions only - lexical overlap is advisory, not verified semantic agreement; no averaged score and no effect on approval or publishing.",
     }

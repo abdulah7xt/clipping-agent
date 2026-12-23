@@ -82,3 +82,11 @@ Nothing on this checklist counts as live social integration; real providers are 
 - Real footage: generated a package for both `acceptance-fresh-2` clips (manifest hashes matched copied media, 10 storyboard frames each, timelines present, 4 templates). The original campaign was not modified.
 - NOT completed: review-workstation integration of the package/timeline/comparison, comparative framing previews, validated import of the extended human editorial rating artifact, and a new acceptance review page.
 - Weighted completion: 56/100 (human/AI evaluation 6/10 for the verified package+comparison machinery; no credit for external evaluations or human ratings that do not exist). The 60% target was NOT reached.
+
+## 2026-12-23 - package/comparison integrity hardening (increment 7, partial)
+
+- `prepare-evaluation` now validates requested clip IDs against the real campaign inventory before any path use; traversal, absolute paths, separators, empty and unknown IDs are rejected.
+- `compare-evaluations` verifies both reports against the CURRENT media hash and duration (missing, zero, negative, non-finite or non-numeric durations are rejected), validates timestamps, and refuses stale/historical reports. Lexical overlap is now explicitly advisory (`ADVISORY_OVERLAP`/`ADVISORY_DIVERGENCE`) with the underlying statements shown; it is never presented as semantic agreement.
+- Tests: 19 in tests\test_editorial_package.py (traversal, stale hash, invalid durations, out-of-range timestamps, advisory labelling, state preservation).
+- NOT completed: integrated offline review workstation for the acceptance clips, comparative framing previews in a new workspace, and validated human editorial rating import/submission.
+- Weighted completion remains 56/100; the 60% target is not reached (no new category evidence awarded).

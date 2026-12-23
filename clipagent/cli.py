@@ -972,11 +972,21 @@ def _cmd_compare_evaluations(settings: Settings, brief: CampaignBrief, args: arg
         second = json.loads(Path(args.second).read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
         raise WorkflowError(f"Could not read evaluation reports: {exc}") from exc
+    out_dir = campaign_out_dir(settings, brief.campaign_id)
+    current: dict[str, dict] = {}
+    for clip_json in sorted((out_dir / "clips").glob("*/clip.json")):
+        media_path = clip_json.parent / "clip.mp4"
+        if not media_path.is_file():
+            continue
+        meta = json.loads(clip_json.read_text(encoding="utf-8"))
+        current[clip_json.parent.name] = {
+            "sha256": hashlib.sha256(media_path.read_bytes()).hexdigest(),
+            "duration": float((meta.get("media") or {}).get("duration") or 0.0),
+        }
     try:
-        result = compare_evaluations(first, second)
+        result = compare_evaluations(first, second, current_clips=current)
     except ValueError as exc:
         raise WorkflowError(f"Cannot compare evaluations: {exc}") from exc
-    out_dir = campaign_out_dir(settings, brief.campaign_id)
     folder = out_dir / "external-evaluations" / "comparisons"
     folder.mkdir(parents=True, exist_ok=True)
     path = folder / f"{result['clip_id']}-{utc_now().replace(':', '').replace('-', '')}-comparison.json"
