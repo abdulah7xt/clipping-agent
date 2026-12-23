@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+from .captions import contains_phrase
 from .subtitles import Cue
 
 NOT_ASSESSED = "NOT_ASSESSED"
@@ -149,3 +150,63 @@ def cues_from_segments(segments: list[dict], duration: float) -> CueReport:
     report.word_timestamps_available = any(segment.get("words") for segment in segments or [])
     report.word_level_alignment = ASSESSED if report.word_timestamps_available else NOT_ASSESSED
     return report
+
+
+MIN_PHRASE_SECONDS = 2.0
+MIN_NEIGHBOUR_SECONDS = 0.3
+
+
+def ensure_phrase_duration(
+    cues: list[Cue],
+    phrases: list[str],
+    duration: float,
+    *,
+    min_seconds: float = MIN_PHRASE_SECONDS,
+) -> tuple[list[Cue], dict]:
+    """Extend cues so required phrases stay visible >= min_seconds.
+
+    The quality threshold is never lowered and no overlap is created. When the
+    window is too short the cues are left as close as safely possible and the
+    shortfall is reported.
+    """
+    working = [Cue(cue.start, cue.end, cue.text) for cue in cues]
+    adjustments: list[str] = []
+    warnings: list[str] = []
+    for phrase in phrases:
+        visible = sum(cue.end - cue.start for cue in working if contains_phrase(cue.text, phrase))
+        if visible >= min_seconds:
+            continue
+        index = next((i for i, cue in enumerate(working) if contains_phrase(cue.text, phrase)), None)
+        if index is None:
+            warnings.append(f'required phrase "{phrase}" is not in any cue')
+            continue
+        cue = working[index]
+        need = min_seconds - (cue.end - cue.start)
+        limit = working[index + 1].start if index + 1 < len(working) else duration
+        extend = min(need, max(0.0, limit - cue.end))
+        if extend > 0:
+            cue = Cue(cue.start, round(cue.end + extend, 3), cue.text)
+            working[index] = cue
+            adjustments.append(f'extended "{phrase}" cue forward by {extend:.2f}s')
+            need -= extend
+        if need > 0 and index > 0:
+            previous = working[index - 1]
+            room = max(0.0, previous.end - previous.start - MIN_NEIGHBOUR_SECONDS)
+            take = min(need, room)
+            if take > 0:
+                working[index - 1] = Cue(previous.start, round(previous.end - take, 3), previous.text)
+                working[index] = Cue(round(cue.start - take, 3), cue.end, cue.text)
+                adjustments.append(f'extended "{phrase}" cue backward by {take:.2f}s')
+                need -= take
+        if need > 0:
+            warnings.append(f'could not reach {min_seconds:g}s for "{phrase}" (short by {need:.2f}s)')
+    working = [cue for cue in working if cue.end - cue.start >= MIN_NEIGHBOUR_SECONDS - 1e-9]
+    return working, {
+        "applied": bool(adjustments),
+        "adjustments": adjustments,
+        "warnings": warnings,
+        "phrase_visible_seconds": {
+            phrase: round(sum(cue.end - cue.start for cue in working if contains_phrase(cue.text, phrase)), 3)
+            for phrase in phrases
+        },
+    }

@@ -84,3 +84,42 @@ def test_segments_with_missing_timestamps_are_skipped_not_invented():
     assert any("missing timestamp" in warning for warning in report.warnings)
     assert any("low confidence" in warning for warning in report.warnings)
     assert report.word_level_alignment == NOT_ASSESSED
+
+
+def test_phrase_duration_extends_forward_when_room_exists():
+    from clipagent.alignment import ensure_phrase_duration
+
+    cues = [Cue(0.0, 2.0, "intro"), Cue(2.0, 3.0, "ForgeGUI MCP")]
+    adjusted, report = ensure_phrase_duration(cues, ["ForgeGUI MCP"], 5.0)
+    assert report["applied"] is True
+    assert adjusted[-1].end - adjusted[-1].start >= 2.0
+    assert report["phrase_visible_seconds"]["ForgeGUI MCP"] >= 2.0
+
+
+def test_phrase_duration_extends_backward_at_the_end_of_the_clip():
+    from clipagent.alignment import ensure_phrase_duration
+
+    cues = [Cue(0.0, 2.0, "intro"), Cue(2.0, 3.0, "ForgeGUI MCP")]
+    adjusted, report = ensure_phrase_duration(cues, ["ForgeGUI MCP"], 3.0)
+    assert adjusted[-1].end - adjusted[-1].start >= 2.0
+    assert adjusted[0].end <= adjusted[1].start  # no overlap
+    assert report["warnings"] == []
+
+
+def test_phrase_duration_reports_when_it_cannot_reach_the_minimum():
+    from clipagent.alignment import ensure_phrase_duration
+
+    cues = [Cue(0.0, 1.0, "ForgeGUI MCP")]
+    adjusted, report = ensure_phrase_duration(cues, ["ForgeGUI MCP"], 1.2)
+    assert report["warnings"]
+    assert adjusted[0].end - adjusted[0].start < 2.0
+
+
+def test_phrase_duration_ignores_absent_or_already_long_phrases():
+    from clipagent.alignment import ensure_phrase_duration
+
+    unchanged, report = ensure_phrase_duration([Cue(0.0, 3.0, "ForgeGUI MCP")], ["ForgeGUI MCP"], 5.0)
+    assert unchanged == [Cue(0.0, 3.0, "ForgeGUI MCP")]
+    assert report["applied"] is False
+    _, missing = ensure_phrase_duration([Cue(0.0, 3.0, "other")], ["ForgeGUI MCP"], 5.0)
+    assert missing["warnings"]

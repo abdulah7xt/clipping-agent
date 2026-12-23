@@ -12,7 +12,7 @@ from .brief import CampaignBrief
 from .captions import Transport, generate_caption
 from .config import Settings
 from .creative import beat_sheet, caption_checks, hook_candidates, hook_variants_from_caption, rank_hooks
-from .alignment import validate_cues
+from .alignment import ensure_phrase_duration, validate_cues
 from .footage import discover_footage, ingest_manifest, save_manifest
 from .media import MediaError, probe
 from .quality import analyze_media_quality
@@ -350,6 +350,7 @@ def run_campaign(
 
         cues = []
         cue_report = None
+        branding_report = None
         subtitle_source = SUBTITLE_SOURCE_NONE
         if brief.subtitles_enabled:
             if brief.transcribe_audio:
@@ -374,6 +375,15 @@ def run_campaign(
                         "subtitle validation: " + "; ".join(cue_report.errors + cue_report.warnings)
                     )
                 cues = cue_report.cues
+            if cues and brief.onscreen_phrases:
+                cues, branding_report = ensure_phrase_duration(
+                    cues, list(brief.onscreen_phrases), window.duration
+                )
+                if branding_report["adjustments"] or branding_report["warnings"]:
+                    clip_warnings.append(
+                        "branding duration: "
+                        + "; ".join(branding_report["adjustments"] + branding_report["warnings"])
+                    )
             if not cues:
                 clip_warnings.append("no subtitle text was available; clip rendered without subtitles")
         subtitle_record = subtitle_provenance(
@@ -479,6 +489,7 @@ def run_campaign(
                 "subtitle_provenance": subtitle_record,
                 "subtitle_text": " ".join(cue.text for cue in cues),
                 "subtitle_validation": cue_report.to_dict() if cue_report else None,
+                "branding_duration": branding_report,
                 "logo_required": brief.logo.required,
                 "logo_applied": bool(render_info["logo_applied"]),
                 "logo_asset": render_info["logo_asset"],

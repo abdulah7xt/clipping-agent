@@ -12,8 +12,8 @@ Legend: COMPLETE / PARTIAL / MISSING / BLOCKED (owner or external) / NOT_ASSESSE
 | Media probe and technical quality | COMPLETE | `media.py`, `quality.py` | black/freeze/blur/audio tests | no perceptual content judgment | none |
 | Scene detection, selection, interest ranking, redundancy | COMPLETE | `select.py` | `test_select`, `test_interest_ranking` (12), before/after comparison | no human labels; frame statistics only | none |
 | Clip extraction and rendering | COMPLETE | `render.py`, `pipeline.py` | render tests, acceptance run | - | none |
-| Reframing | PARTIAL | `render.py`, `motion.py` | `test_render`, `test_motion` (5), safe-area draft | crop / blur_pad / motion-guided static crop; no subject tracking |
-| Captions and subtitles | PARTIAL | `captions.py`, `subtitles.py`, `transcribe.py`, `alignment.py` | caption/subtitle tests, cue validation + reading-speed tests, real tiny-model run | no speech-containing authorized footage to validate transcript quality | none |
+| Reframing | PARTIAL | `render.py`, `motion.py` | `test_render`, `test_motion` (5), 3-way controlled comparison (2026-12-23) | crop / blur_pad / motion-guided static crop; no subject tracking; no editorial superiority claimed |
+| Captions and subtitles | PARTIAL | `captions.py`, `subtitles.py`, `transcribe.py`, `alignment.py` | caption/subtitle tests, cue validation + reading-speed tests, phrase-duration enforcement (branding 1.43s -> 2.00s verified), real tiny-model run | no speech-containing authorized footage to validate transcript quality | none |
 | Audio processing | COMPLETE | `render.py`, `brief.py`, `pipeline.py` | music/normalization tests; measured -22.08 -> -16.16 LUFS, true peak -1.45 dBFS | loudnorm can raise noise on very quiet sources; explicit `normalize: false` still preserves original audio | none |
 | Technical + editorial quality gate | COMPLETE | `validate.py`, `quality_assessment.py` | quality tests, real sample REVISE | editorial judgments are heuristics, not ground truth | none |
 | Safe automatic correction | PARTIAL | `manager.py`, workflow | retry/block tests | no automatic media re-render repair |

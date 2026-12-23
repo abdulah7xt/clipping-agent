@@ -7,6 +7,11 @@ Two validated clips with motion reframing, normalized audio and cue validation
 were produced from authorized footage. Both are `REVISE` and await human review.
 See `docs/acceptance-20261223-fresh-campaign.md`.
 
+Follow-up (done 2026-12-23): required on-screen phrase duration is now enforced
+(1.43 s -> 2.00 s), a three-strategy reframing comparison was generated, and a
+fresh campaign re-validated at 68 checks with only the REVISE warnings left.
+See `docs/milestone-20261223-branding-reframe.md`.
+
 ## 1. Evidence for selection quality (next)
 Collect human ratings with `python -m clipagent evaluate <brief>` on real
 candidates, then tune interest weights **only** against those ratings.
