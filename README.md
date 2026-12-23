@@ -182,6 +182,7 @@ All commands are `python -m clipagent <command>`.
 | `export <brief> [--clip ID ...]` | Build `out/<campaign>/export/` and `out/<campaign>/<campaign>-export.zip` from approved clips. |
 | `platform-export <brief> [--clip ID ...]` | Build platform-labelled draft packages (TikTok, Instagram Reels, YouTube Shorts internal preview) under `out/<campaign>/platform-drafts/` from approved clips. Enforces the validation/quality gate, writes SHA-256 manifests and never uploads or publishes. |
 | `evaluate <brief> [--top N]` | Build a balanced human rating sheet (`out/<campaign>/evaluation/rating-sheet.{json,md}`) from existing selection and quality artifacts. Ratings stay blank; nothing is approved or published. |
+| `record-ratings <brief> --file <sheet.json>` | Import and validate a completed rating sheet (schema, campaign and clip IDs, integer 1-5 ratings, comments) and write a new dated submission report under `out/<campaign>/evaluation/submissions/`. Never overwrites prior submissions and never changes selection weights or approvals. |
 | `publish <brief> [--clip ID ...] [--dry-run]` | Publish approved clips via the Instagram Graph API when fully configured; otherwise (or with `--dry-run`) export instead. |
 | `ig-selftest` | Verify `IG_ACCESS_TOKEN` belongs to `IG_EXPECTED_USERNAME` and `IG_USER_ID` via `GET /me`. Never posts. |
 

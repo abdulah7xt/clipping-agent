@@ -149,3 +149,178 @@ def write_evaluation(out_dir: str | Path, artifact: dict) -> tuple[Path, Path]:
     md_path = target / "rating-sheet.md"
     md_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return json_path, md_path
+
+
+RATING_GUIDE = {
+    "interest": "1 = not interesting, 5 = very interesting",
+    "context": "1 = needs prior context, 5 = understandable on its own",
+    "completeness": "1 = cut off, 5 = complete moment",
+    "redundancy": "1 = distinct, 5 = highly redundant with another candidate (HIGH IS WORSE)",
+}
+COMMENT_LIMIT = 500
+MIN_AGREEMENT_SAMPLE = 5
+
+
+def validate_submission(sheet: dict, submission: dict) -> dict:
+    """Validate a human-completed sheet against the generated rating sheet."""
+    errors: list[str] = []
+    if not isinstance(submission, dict):
+        return {"ok": False, "errors": ["submission must be a JSON object"], "validated": {}, "missing": [], "rated": 0}
+    if submission.get("version") != sheet.get("version"):
+        errors.append(f"schema version mismatch: expected {sheet.get('version')!r}")
+    if submission.get("campaign_id") != sheet.get("campaign_id"):
+        errors.append(f"campaign id mismatch: expected {sheet.get('campaign_id')!r}")
+    known = {item["clip_id"]: item for item in sheet.get("candidates") or []}
+    validated: dict[str, dict] = {}
+    for index, item in enumerate(submission.get("candidates") or []):
+        if not isinstance(item, dict):
+            errors.append(f"candidate {index}: must be an object")
+            continue
+        clip_id = item.get("clip_id")
+        if not isinstance(clip_id, str) or clip_id not in known:
+            errors.append(f"candidate {index}: unknown clip_id {clip_id!r}")
+            continue
+        if clip_id in validated:
+            errors.append(f"candidate {clip_id}: duplicate clip_id")
+            continue
+        ratings = item.get("ratings")
+        if not isinstance(ratings, dict):
+            errors.append(f"candidate {clip_id}: ratings must be an object")
+            continue
+        clean: dict = {}
+        for field_name in RATING_FIELDS:
+            value = ratings.get(field_name)
+            if value is None:
+                clean[field_name] = None
+                continue
+            if isinstance(value, bool) or not isinstance(value, int):
+                errors.append(f"candidate {clip_id}: {field_name} must be an integer 1-5 (booleans/strings rejected)")
+                continue
+            if not 1 <= value <= 5:
+                errors.append(f"candidate {clip_id}: {field_name}={value} is outside 1-5")
+                continue
+            clean[field_name] = value
+        comments = ratings.get("comments", "")
+        if not isinstance(comments, str):
+            errors.append(f"candidate {clip_id}: comments must be a string")
+        elif len(comments) > COMMENT_LIMIT:
+            errors.append(f"candidate {clip_id}: comments exceed {COMMENT_LIMIT} characters")
+        else:
+            clean["comments"] = comments
+        validated[clip_id] = clean
+    missing = [clip_id for clip_id in known if clip_id not in validated]
+    rated = sum(
+        1 for values in validated.values() if any(values.get(name) is not None for name in RATING_FIELDS)
+    )
+    return {"ok": not errors, "errors": errors, "validated": validated, "missing": missing, "rated": rated}
+
+
+def _ranks(values: list[float]) -> list[float]:
+    order = sorted(range(len(values)), key=lambda index: values[index])
+    ranks = [0.0] * len(values)
+    for position, index in enumerate(order, start=1):
+        ranks[index] = float(position)
+    return ranks
+
+
+def _spearman(first: list[float], second: list[float]) -> float | None:
+    if len(first) != len(second) or len(first) < 2:
+        return None
+    a, b = _ranks(first), _ranks(second)
+    mean_a, mean_b = sum(a) / len(a), sum(b) / len(b)
+    cov = sum((x - mean_a) * (y - mean_b) for x, y in zip(a, b))
+    var_a = sum((x - mean_a) ** 2 for x in a)
+    var_b = sum((y - mean_b) ** 2 for y in b)
+    if var_a == 0 or var_b == 0:
+        return None
+    return round(cov / ((var_a * var_b) ** 0.5), 4)
+
+
+def build_ratings_report(sheet: dict, validated: dict) -> dict:
+    candidates = []
+    for item in sheet.get("candidates") or []:
+        clip_id = item["clip_id"]
+        ratings = validated.get(clip_id) or {}
+        rated = any(ratings.get(name) is not None for name in RATING_FIELDS)
+        candidates.append(
+            {
+                "clip_id": clip_id,
+                "start": item.get("start"),
+                "end": item.get("end"),
+                "total_score": item.get("total_score"),
+                "interest_score": item.get("interest_score"),
+                "ratings": ratings,
+                "rated": rated,
+                "missing": [name for name in RATING_FIELDS if ratings.get(name) is None],
+            }
+        )
+    rated_items = [item for item in candidates if item["rated"]]
+    sample = len(rated_items)
+    agreement: dict = {
+        "status": "INSUFFICIENT_SAMPLE",
+        "sample": sample,
+        "note": f"{sample} rated candidate(s) is below the {MIN_AGREEMENT_SAMPLE} needed for agreement analysis; no weight change is recommended.",
+    }
+    if sample >= MIN_AGREEMENT_SAMPLE:
+        composite = []
+        for item in rated_items:
+            values = [item["ratings"].get(name) for name in ("interest", "context", "completeness")]
+            redundancy = item["ratings"].get("redundancy")
+            measured = [value for value in values if value is not None]
+            if redundancy is not None:
+                measured.append(6 - redundancy)
+            composite.append(sum(measured) / len(measured))
+        scores = [float(item["total_score"] or 0) for item in rated_items]
+        agreement = {
+            "status": "COMPUTED",
+            "sample": sample,
+            "spearman_total_vs_human": _spearman(scores, composite),
+            "note": "Rank correlation only; small samples are unstable and this is not proof of quality.",
+        }
+    return {
+        "campaign_id": sheet.get("campaign_id"),
+        "generated_at": utc_now(),
+        "rating_guide": RATING_GUIDE,
+        "sample_size": sample,
+        "candidate_count": len(candidates),
+        "completion": f"{sample}/{len(candidates)} candidates rated",
+        "agreement": agreement,
+        "candidates": candidates,
+        "weights_changed": False,
+    }
+
+
+def write_rating_submission(out_dir: str | Path, report: dict) -> tuple[Path, Path]:
+    """Write a NEW submission artifact; never overwrites a previous one."""
+    import uuid
+
+    folder = Path(out_dir) / "evaluation" / "submissions"
+    folder.mkdir(parents=True, exist_ok=True)
+    stem = report["generated_at"].replace(":", "").replace("-", "") + "-" + uuid.uuid4().hex[:6]
+    json_path = folder / f"{stem}.json"
+    md_path = folder / f"{stem}.md"
+    if json_path.exists() or md_path.exists():
+        raise FileExistsError(f"refusing to overwrite {json_path}")
+    json_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
+    lines = [
+        f"# Human rating submission - {report['campaign_id']}",
+        "",
+        f"- Sample size: **{report['sample_size']}** of {report['candidate_count']} candidates ({report['completion']})",
+        f"- Agreement: {report['agreement']['status']} - {report['agreement']['note']}",
+        "- Selection weights were NOT changed.",
+        "",
+        "## Rating meanings",
+        "",
+    ]
+    lines += [f"- `{name}`: {meaning}" for name, meaning in RATING_GUIDE.items()]
+    lines += ["", "| Clip | Interval | Total | Interest | Ratings | Missing |", "| --- | --- | ---: | ---: | --- | --- |"]
+    for item in report["candidates"]:
+        ratings = ", ".join(
+            f"{name}={item['ratings'].get(name)}" for name in RATING_FIELDS if item["ratings"].get(name) is not None
+        ) or "(none)"
+        lines.append(
+            f"| {item['clip_id']} | {item['start']}-{item['end']} | {item['total_score']} | "
+            f"{item['interest_score']} | {ratings} | {', '.join(item['missing']) or '-'} |"
+        )
+    md_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return json_path, md_path

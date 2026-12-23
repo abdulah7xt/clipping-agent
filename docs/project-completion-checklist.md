@@ -20,7 +20,7 @@ Legend: COMPLETE / PARTIAL / MISSING / BLOCKED (owner or external) / NOT_ASSESSE
 | Human review, approve, reject, restore | COMPLETE | `workflow.py`, `review.py`, `cli.py` | workflow/review tests | - | none |
 | REVISE acknowledgement and REJECT gates | COMPLETE | `workflow.py`, `validate.py` | 6 focused safeguard tests | - | none |
 | Platform-ready draft export | COMPLETE | `platforms.py`, `platform_export.py`, `cli.py` | 7 CLI tests + manifest checks | platform rules are local approximations | none |
-| Human evaluation artifact | COMPLETE | `evaluation.py`, `cli.py` | `tests/test_evaluation.py` (4) | ratings require a human |
+| Human evaluation artifact | COMPLETE (capture) / ratings pending | `evaluation.py`, `cli.py` | `tests/test_evaluation.py` (4), `tests/test_ratings.py` (11) | rating import/validation CLI exists (`record-ratings`); no human ratings have been submitted yet, so no weight tuning |
 | Publishing | BLOCKED | `instagram.py`, `connectors/`, `publishing.py` | mock contract tests | real accounts/OAuth/app review needed | YES |
 | Analytics and performance feedback | MISSING | `analytics.py` (schemas only) | schema tests | no authorized data source | YES |
 | Local orchestration (manager/supervisor) | COMPLETE | `bridge/manager.py`, `supervisor.py` | manager/supervisor tests | hosted execution not deployed | YES for hosting |

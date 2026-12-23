@@ -12,7 +12,13 @@ from pathlib import Path
 
 from .brief import BriefError, CampaignBrief, load_brief
 from .config import Settings, load_settings
-from .evaluation import build_evaluation, write_evaluation
+from .evaluation import (
+    build_evaluation,
+    build_ratings_report,
+    validate_submission,
+    write_evaluation,
+    write_rating_submission,
+)
 from .footage import discover_footage, ingest_manifest, save_manifest
 from .instagram import PublishError, selftest
 from .intake import IntakeError, intake_campaign
@@ -914,6 +920,30 @@ def _cmd_evaluate(settings: Settings, brief: CampaignBrief, args: argparse.Names
     return 0
 
 
+def _cmd_record_ratings(settings: Settings, brief: CampaignBrief, args: argparse.Namespace) -> int:
+    out_dir = campaign_out_dir(settings, brief.campaign_id)
+    sheet_path = out_dir / "evaluation" / "rating-sheet.json"
+    if not sheet_path.is_file():
+        raise WorkflowError(
+            f"No rating sheet found at {sheet_path}. Run: python -m clipagent evaluate <brief>"
+        )
+    try:
+        sheet = json.loads(sheet_path.read_text(encoding="utf-8"))
+        submission = json.loads(Path(args.file).read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise WorkflowError(f"Could not read rating files: {exc}") from exc
+    result = validate_submission(sheet, submission)
+    if not result["ok"]:
+        raise WorkflowError("Invalid rating submission:\n- " + "\n- ".join(result["errors"]))
+    report = build_ratings_report(sheet, result["validated"])
+    json_path, md_path = write_rating_submission(out_dir, report)
+    print(f"Recorded ratings for {report['sample_size']}/{report['candidate_count']} candidate(s).")
+    print(f"Submission: {json_path}")
+    print(f"Report: {md_path}")
+    print("Selection weights were not changed.")
+    return 0
+
+
 def _cmd_export(settings: Settings, brief: CampaignBrief, args: argparse.Namespace) -> int:
     out_dir = campaign_out_dir(settings, brief.campaign_id)
     state = load_state(out_dir, brief.campaign_id)
@@ -1138,6 +1168,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_eval.add_argument("brief")
     p_eval.add_argument("--top", type=int, default=6, help="Maximum candidates in the shortlist")
 
+    p_ratings = sub.add_parser("record-ratings", help="Import a completed human rating sheet.")
+    p_ratings.add_argument("brief")
+    p_ratings.add_argument("--file", required=True, help="Completed rating-sheet JSON")
+
     p_publish = sub.add_parser("publish", help="Publish approved clips via the Instagram API, or export if not configured.")
     p_publish.add_argument("brief")
     p_publish.add_argument("--clip", action="append", default=[], help="Approved clip id to publish (repeatable; default all)")
@@ -1209,6 +1243,9 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "evaluate":
             brief, _ = _load(args.brief)
             return _cmd_evaluate(settings, brief, args)
+        if args.command == "record-ratings":
+            brief, _ = _load(args.brief)
+            return _cmd_record_ratings(settings, brief, args)
         if args.command == "publish":
             brief, _ = _load(args.brief)
             return _cmd_publish(settings, brief, args)

@@ -13,18 +13,15 @@ fresh campaign re-validated at 68 checks with only the REVISE warnings left.
 See `docs/milestone-20261223-branding-reframe.md`.
 
 ## 1. Evidence for selection quality (next)
-Collect human ratings with `python -m clipagent evaluate <brief>` on real
-candidates, then tune interest weights **only** against those ratings.
-Depends on: nothing. Owner action: rate the shortlist.
+Generate a rating sheet with `python -m clipagent evaluate <brief>`, have a
+human fill it in, import it with
+`python -m clipagent record-ratings <brief> --file <sheet.json>`, and tune
+interest weights **only** against those ratings. Depends on: nothing. Owner
+action: actually rate the shortlist.
 
-## 2. Speech-based moments and captions
-Validate the installed faster-whisper tiny model on a short speech clip the
-owner owns, then use the transcript for moment selection and accurate captions.
-Depends on: a speech-containing authorized clip. Owner-gated: no new models.
-
-## 3. Reframing decision
-Decide the per-content strategy (crop vs blur-pad vs motion-guided) after human
-inspection of the comparison artifacts. Subject tracking remains unimplemented.
+## 2. Inspect reframing options
+Compare `crop`, `blur_pad` and `motion` outputs (a controlled comparison exists)
+and choose a per-content strategy. Subject tracking remains unimplemented.
 
 ## 4. Automatic media correction
 Extend deterministic corrections (re-encode, audio normalization, caption
