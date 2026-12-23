@@ -74,3 +74,11 @@ Nothing on this checklist counts as live social integration; real providers are 
 - Real footage: generated storyboards for both `acceptance-fresh-2` clips in a NEW isolated folder (clip-01 source 0.0-4.5s, clip-02 9.7-14.2s; 10 frames each, contact sheets present). The original campaign and review page were not modified.
 - NOT completed: editorial evidence timeline, `prepare-evaluation` package generator, two-evaluator comparison, extended editorial rating artifact, and a new acceptance review page.
 - Weighted completion: 55/100 (human/AI evaluation category 5/10 for integrated storyboard evidence; no credit for external evaluation or human ratings, which do not exist).
+
+## 2026-12-23 - editorial evaluation package + evaluator comparison (increment 6, partial)
+
+- New `clipagent/editorial_package.py` and CLI `prepare-evaluation <brief> [--clip] [--out-root]`: unique non-overwriting packages containing real clip copies, storyboards, timelines, sanitized metadata, two independent evaluator prompts/templates, a blank human editorial rating template, README and prompt file. Disk space is checked first and media hashes are verified after copying.
+- New `compare-evaluations` command: compares two imported opinions of the SAME clip hash (refuses different hashes, same evaluator identity and malformed reports), reporting agreements/disagreements/conflicts without averaging them into a score.
+- Real footage: generated a package for both `acceptance-fresh-2` clips (manifest hashes matched copied media, 10 storyboard frames each, timelines present, 4 templates). The original campaign was not modified.
+- NOT completed: review-workstation integration of the package/timeline/comparison, comparative framing previews, validated import of the extended human editorial rating artifact, and a new acceptance review page.
+- Weighted completion: 56/100 (human/AI evaluation 6/10 for the verified package+comparison machinery; no credit for external evaluations or human ratings that do not exist). The 60% target was NOT reached.

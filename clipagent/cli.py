@@ -19,6 +19,7 @@ from .evaluation import (
     write_evaluation,
     write_rating_submission,
 )
+from .editorial_package import compare_evaluations, prepare_evaluation_package
 from .external_eval import (
     ExternalEvaluationError,
     load_external_evaluations,
@@ -953,6 +954,41 @@ def _cmd_import_evaluation(settings: Settings, brief: CampaignBrief, args: argpa
     return 0
 
 
+def _cmd_prepare_evaluation(settings: Settings, brief: CampaignBrief, args: argparse.Namespace) -> int:
+    try:
+        package = prepare_evaluation_package(
+            settings, brief, clip_ids=args.clip or None, root=args.out_root
+        )
+    except (OSError, ValueError) as exc:
+        raise WorkflowError(str(exc)) from exc
+    print(f"Evaluation package: {package}")
+    print("Nothing was uploaded or evaluated. Open README.md inside the package for the manual workflow.")
+    return 0
+
+
+def _cmd_compare_evaluations(settings: Settings, brief: CampaignBrief, args: argparse.Namespace) -> int:
+    try:
+        first = json.loads(Path(args.first).read_text(encoding="utf-8"))
+        second = json.loads(Path(args.second).read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise WorkflowError(f"Could not read evaluation reports: {exc}") from exc
+    try:
+        result = compare_evaluations(first, second)
+    except ValueError as exc:
+        raise WorkflowError(f"Cannot compare evaluations: {exc}") from exc
+    out_dir = campaign_out_dir(settings, brief.campaign_id)
+    folder = out_dir / "external-evaluations" / "comparisons"
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / f"{result['clip_id']}-{utc_now().replace(':', '').replace('-', '')}-comparison.json"
+    if path.exists():
+        raise WorkflowError(f"refusing to overwrite existing comparison: {path}")
+    path.write_text(json.dumps(result, indent=2), encoding="utf-8")
+    print(f"Comparison saved: {path}")
+    print(f"Verdicts: {result['verdicts']} | agreement: {result['verdict_agreement']} | conflict: {result['verdict_conflict']}")
+    print("This is a comparison of opinions only; it does not change approval or publishing state.")
+    return 0
+
+
 def _cmd_storyboard(settings: Settings, brief: CampaignBrief, args: argparse.Namespace) -> int:
     out_dir = campaign_out_dir(settings, brief.campaign_id)
     state = load_state(out_dir, brief.campaign_id)
@@ -1257,6 +1293,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_storyboard.add_argument("brief")
     p_storyboard.add_argument("--clip", action="append", default=[], help="Clip id (repeatable; default all)")
 
+    p_prepare = sub.add_parser("prepare-evaluation", help="Build a local evaluation package for manual external review.")
+    p_prepare.add_argument("brief")
+    p_prepare.add_argument("--clip", action="append", default=[], help="Clip id (repeatable; default all)")
+    p_prepare.add_argument("--out-root", default=None, help="Parent folder (default: <campaign>/editorial-evaluations)")
+
+    p_compare = sub.add_parser("compare-evaluations", help="Compare two imported evaluations of the same current clip.")
+    p_compare.add_argument("brief")
+    p_compare.add_argument("--first", required=True, help="First imported evaluation JSON")
+    p_compare.add_argument("--second", required=True, help="Second independent evaluation JSON")
+
     p_publish = sub.add_parser("publish", help="Publish approved clips via the Instagram API, or export if not configured.")
     p_publish.add_argument("brief")
     p_publish.add_argument("--clip", action="append", default=[], help="Approved clip id to publish (repeatable; default all)")
@@ -1337,6 +1383,12 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "storyboard":
             brief, _ = _load(args.brief)
             return _cmd_storyboard(settings, brief, args)
+        if args.command == "prepare-evaluation":
+            brief, _ = _load(args.brief)
+            return _cmd_prepare_evaluation(settings, brief, args)
+        if args.command == "compare-evaluations":
+            brief, _ = _load(args.brief)
+            return _cmd_compare_evaluations(settings, brief, args)
         if args.command == "publish":
             brief, _ = _load(args.brief)
             return _cmd_publish(settings, brief, args)
