@@ -216,10 +216,18 @@ def validate_submission(sheet: dict, submission: dict) -> dict:
 
 
 def _ranks(values: list[float]) -> list[float]:
+    """Competition-free average ranks, so tied values share their mean rank."""
     order = sorted(range(len(values)), key=lambda index: values[index])
     ranks = [0.0] * len(values)
-    for position, index in enumerate(order, start=1):
-        ranks[index] = float(position)
+    position = 0
+    while position < len(order):
+        end = position
+        while end + 1 < len(order) and values[order[end + 1]] == values[order[position]]:
+            end += 1
+        average = (position + end + 2) / 2.0  # 1-based positions position+1 .. end+1
+        for slot in range(position, end + 1):
+            ranks[order[slot]] = average
+        position = end + 1
     return ranks
 
 

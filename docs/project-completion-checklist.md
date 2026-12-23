@@ -20,13 +20,13 @@ Legend: COMPLETE / PARTIAL / MISSING / BLOCKED (owner or external) / NOT_ASSESSE
 | Human review, approve, reject, restore | COMPLETE | `workflow.py`, `review.py`, `cli.py` | workflow/review tests | - | none |
 | REVISE acknowledgement and REJECT gates | COMPLETE | `workflow.py`, `validate.py` | 6 focused safeguard tests | - | none |
 | Platform-ready draft export | COMPLETE | `platforms.py`, `platform_export.py`, `cli.py` | 7 CLI tests + manifest checks | platform rules are local approximations | none |
-| Human evaluation artifact | COMPLETE (capture) / ratings pending | `evaluation.py`, `cli.py` | `tests/test_evaluation.py` (4), `tests/test_ratings.py` (11) | rating import/validation CLI exists (`record-ratings`); no human ratings have been submitted yet, so no weight tuning |
+| Human evaluation artifact | COMPLETE (capture + offline review) / ratings pending | `evaluation.py`, `review.py`, `cli.py` | `tests/test_evaluation.py` (4), `tests/test_ratings.py` (13), review-page rating tests | rating import/validation and offline review export exist; no human ratings have been submitted yet, so no weight tuning |
 | Publishing | BLOCKED | `instagram.py`, `connectors/`, `publishing.py` | mock contract tests | real accounts/OAuth/app review needed | YES |
 | Analytics and performance feedback | MISSING | `analytics.py` (schemas only) | schema tests | no authorized data source | YES |
 | Local orchestration (manager/supervisor) | COMPLETE | `bridge/manager.py`, `supervisor.py` | manager/supervisor tests | hosted execution not deployed | YES for hosting |
 | Task journal, retries, recovery | COMPLETE | `bridge/manager.py` | transition/recovery/STOP tests | - | none |
 | CLI integration | COMPLETE | `cli.py` | CLI tests | - | none |
-| Fresh isolated campaign acceptance | COMPLETE (run) / human review pending | `docs/acceptance-20261223-fresh-campaign.md` | 2 clips, motion reframe, cue validation, 66 checks passed | both clips are REVISE; none approved | YES for approval |
+| Fresh isolated campaign acceptance | COMPLETE (run) / human review pending | `docs/acceptance-20261223-fresh-campaign.md`, `docs/milestone-20261223-branding-reframe.md` | latest run `acceptance-fresh-2`: 2 clips, motion reframe, cue validation, **68 checks passed**; the earlier 66-check run remains historical evidence in the acceptance report | both clips are REVISE; none approved | YES for approval |
 | Real-campaign platform-export smoke | BLOCKED | `spring-launch` legacy campaign + fresh acceptance | manifest verified earlier; fresh run has no approved clip | no current-gate clip is human-approved, so export remains blocked | YES for approval |
 | Documentation and runbooks | PARTIAL | `README.md`, `docs/` | documentation drift tests | README is long; `origin/master` is synchronized after each accepted milestone | none |
 | Visual-semantic understanding | NOT_ASSESSED | - | - | no approved local vision model |

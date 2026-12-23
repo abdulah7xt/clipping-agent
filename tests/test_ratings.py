@@ -172,3 +172,18 @@ def test_record_ratings_is_registered_in_the_cli():
     parsed = build_parser().parse_args(["record-ratings", "campaigns/example.yaml", "--file", "sheet.json"])
     assert parsed.command == "record-ratings"
     assert parsed.file == "sheet.json"
+
+
+def test_average_ranks_for_tied_values():
+    from clipagent.evaluation import _ranks
+
+    assert _ranks([10.0, 20.0, 20.0, 30.0]) == [1.0, 2.5, 2.5, 4.0]
+    assert _ranks([5.0, 5.0, 5.0]) == [2.0, 2.0, 2.0]
+
+
+def test_spearman_with_ties_and_constant_lists():
+    from clipagent.evaluation import _spearman
+
+    assert _spearman([1, 2, 2, 3], [1, 2, 2, 3]) == 1.0
+    assert _spearman([1, 1, 1], [2, 3, 4]) is None
+    assert _spearman([1], [1]) is None

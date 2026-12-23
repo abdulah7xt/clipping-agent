@@ -60,6 +60,6 @@ drift.
 | Workflow/approval | `test_workflow.py`, `test_review.py`, `test_cli.py` | real account identity not exercised |
 | Platform export | `test_platforms.py`, `test_platform_export.py`, `test_platform_export_cli.py` | platform requirements are local approximations |
 | Publishing/analytics | `test_publishing.py`, `test_connectors.py`, `test_analytics.py` | mocks only; providers NOT_CONNECTED; no real metrics |
-| Evaluation | `test_evaluation.py` | no human ratings collected yet |
+| Evaluation | `test_evaluation.py`, `test_ratings.py`, `test_review.py` | no human ratings collected yet |
 | Orchestration | `test_manager.py`, `test_supervisor.py`, `test_task_orchestration.py`, `test_worker.py`, `test_coordinator.py`, `test_permissions.py` | hosted coordinator not deployed |
 | Release/acceptance | `test_final_acceptance.py`, `test_release_package.py`, `test_repeatable_end_to_end.py`, `test_repeatability_soak.py` | real-campaign export limited by eligible approved clip |

@@ -13,6 +13,7 @@ from pathlib import Path
 
 from .brief import CampaignBrief
 from .config import Settings
+from .evaluation import RATING_FIELDS
 from .util import utc_now
 
 _STATUS_HELP = {
@@ -71,6 +72,124 @@ def _caption_quality(caption: dict) -> str:
     return f"Quality score {score}/100 ({_e(method)})."
 
 
+RATING_CONTROLS = (
+    ("interest", "Interest", "1 = not interesting, 5 = very interesting"),
+    ("context", "Context", "1 = needs prior context, 5 = understandable on its own"),
+    ("completeness", "Completeness", "1 = cut off, 5 = complete moment"),
+    ("redundancy", "Redundancy", "1 = distinct, 5 = highly redundant (higher is worse)"),
+)
+RATING_COMMENT_LIMIT = 500
+
+
+def _json_for_html(data: object) -> str:
+    """JSON safe to embed inside a <script> element."""
+    return (
+        json.dumps(data, ensure_ascii=False)
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("&", "\\u0026")
+    )
+
+
+def _rating_form(clip_id: str, candidate: dict, clip_report: dict) -> str:
+    quality = next(
+        (check for check in (clip_report.get("checks") or []) if check.get("id") == "quality.assessment"),
+        {},
+    )
+    details = quality.get("details") or {}
+    decision = details.get("decision") or "not recorded"
+    warnings = ", ".join(str(item) for item in details.get("warnings") or []) or "none"
+    rows: list[str] = []
+    for name, label, meaning in RATING_CONTROLS:
+        options = "".join(
+            f'<option value="{value}">{value} - {_e(scale)}</option>'
+            for value, scale in (
+                (1, meaning.split(", ", 1)[1] if name == "redundancy" else "low"),
+                (2, "low-medium"),
+                (3, "medium"),
+                (4, "medium-high"),
+                (5, "high" if name != "redundancy" else "high (worst)"),
+            )
+        )
+        rows.append(
+            f'<label class="rating-row"><span>{_e(label)}</span>'
+            f'<select data-field="{name}"><option value="">-</option>{options}</select>'
+            f'<small>{_e(meaning)}</small></label>'
+        )
+    return f"""
+<fieldset class="rating" data-rating-clip="{_e(clip_id)}">
+  <legend>Human rating - {_e(clip_id)}</legend>
+  <p class="muted">Quality decision: <strong>{_e(decision)}</strong> &middot; warnings: {_e(warnings)}</p>
+  {''.join(rows)}
+  <label class="rating-row"><span>Comments</span>
+    <textarea data-field="comments" maxlength="{RATING_COMMENT_LIMIT}" rows="2"
+      placeholder="Optional, max {RATING_COMMENT_LIMIT} characters"></textarea></label>
+</fieldset>
+"""
+
+
+def _rating_export_section(sheet: dict) -> str:
+    template = {
+        "version": 1,
+        "campaign_id": sheet["campaign_id"],
+        "candidates": [
+            {
+                "clip_id": item["clip_id"],
+                "ratings": {**{name: None for name in RATING_FIELDS}, "comments": ""},
+            }
+            for item in sheet["candidates"]
+        ],
+    }
+    return f"""
+<section class="rating-export">
+  <h2>Submit your ratings</h2>
+  <p>Rate only the clips you watched. Blank ratings stay blank (they are never treated as zero).
+     Redundancy is inverted: <strong>5 means highly redundant and is worse</strong>.</p>
+  <p><button id="download-ratings" type="button">Download rating submission (JSON)</button>
+     <span id="rating-status" class="muted"></span></p>
+  <p class="muted">Then import it:
+     <code>python -m clipagent record-ratings &lt;brief&gt; --file rating-submission.json</code></p>
+</section>
+<script type="application/json" id="rating-template">{_json_for_html(template)}</script>
+<script>
+(function () {{
+  var templateElement = document.getElementById('rating-template');
+  var button = document.getElementById('download-ratings');
+  if (!templateElement || !button) {{ return; }}
+  button.addEventListener('click', function () {{
+    var payload = JSON.parse(templateElement.textContent);
+    var forms = {{}};
+    Array.prototype.forEach.call(document.querySelectorAll('[data-rating-clip]'), function (node) {{
+      forms[node.getAttribute('data-rating-clip')] = node;
+    }});
+    payload.candidates.forEach(function (candidate) {{
+      var root = forms[candidate.clip_id];
+      if (!root) {{ return; }}
+      ['interest', 'context', 'completeness', 'redundancy'].forEach(function (field) {{
+        var select = root.querySelector('select[data-field="' + field + '"]');
+        var raw = select ? select.value : '';
+        candidate.ratings[field] = raw === '' ? null : parseInt(raw, 10);
+      }});
+      var comments = root.querySelector('textarea[data-field="comments"]');
+      candidate.ratings.comments = comments ? comments.value.slice(0, {RATING_COMMENT_LIMIT}) : '';
+    }});
+    var blob = new Blob([JSON.stringify(payload, null, 2)], {{ type: 'application/json' }});
+    var url = URL.createObjectURL(blob);
+    var link = document.createElement('a');
+    link.href = url;
+    link.download = 'rating-submission.json';
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
+    var status = document.getElementById('rating-status');
+    if (status) {{ status.textContent = 'Downloaded rating-submission.json.'; }}
+  }});
+}})();
+</script>
+"""
+
+
 def build_review_html(
     settings: Settings,
     brief: CampaignBrief,
@@ -96,6 +215,36 @@ def build_review_html(
     overall_css = "pass" if report.get("valid") else "fail"
     brief_cmd = f'"{brief_arg}"'
     cards: list[str] = []
+
+    sheet_path = out_path / "evaluation" / "rating-sheet.json"
+    sheet = _load_json(sheet_path)
+    sheet_valid = (
+        sheet.get("version") == 1
+        and isinstance(sheet.get("campaign_id"), str)
+        and isinstance(sheet.get("candidates"), list)
+        and bool(sheet["candidates"])
+        and all(
+            isinstance(item, dict) and isinstance(item.get("clip_id"), str)
+            for item in sheet["candidates"]
+        )
+    )
+    sheet_by_clip = {item["clip_id"]: item for item in sheet.get("candidates") or []} if sheet_valid else {}
+    if sheet_valid:
+        sheet_notice = (
+            f'<p class="note">Rating sheet loaded for campaign <code>{_e(sheet["campaign_id"])}</code> '
+            f'({len(sheet["candidates"])} candidate(s)). Rate below, then download the submission.</p>'
+        )
+    elif sheet_path.is_file():
+        sheet_notice = (
+            '<p class="fail">evaluation/rating-sheet.json exists but is invalid; rating controls are hidden. '
+            "Re-run: <code>python -m clipagent evaluate &lt;brief&gt;</code></p>"
+        )
+    else:
+        sheet_notice = (
+            '<p class="muted">No rating sheet yet. Create one with '
+            "<code>python -m clipagent evaluate &lt;brief&gt;</code>, then refresh this page "
+            "(<code>python -m clipagent review &lt;brief&gt;</code>).</p>"
+        )
 
     clip_ids = list(clips_state.keys())
     for meta_dir in sorted((out_path / "clips").glob("*/clip.json")):
@@ -187,6 +336,7 @@ def build_review_html(
         <p><strong>Reject this clip:</strong> <code>python -m clipagent reject {_e(brief_cmd)} --clip {_e(clip_id)} --reason "What to change"</code></p>
         {restore_html}
       </div>
+      {_rating_form(clip_id, sheet_by_clip[clip_id], clip_report) if clip_id in sheet_by_clip else ""}
     </div>
   </div>
 </article>"""
@@ -216,6 +366,13 @@ def build_review_html(
   .rejection {{ color: var(--bad); }}
   .fix {{ color: var(--warn); }}
   .actions p {{ margin: 6px 0; font-size: 0.92rem; }}
+  .rating {{ border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; margin-top: 12px; }}
+  .rating-row {{ display: grid; grid-template-columns: 110px 90px 1fr; gap: 8px; align-items: center; margin: 5px 0; }}
+  .rating-row small {{ color: var(--muted); }}
+  .rating-row textarea {{ grid-column: 2 / span 2; width: 100%; font: inherit; }}
+  .rating-row select {{ padding: 3px; }}
+  .rating-export {{ border-top: 1px solid var(--border); margin-top: 24px; padding-top: 12px; }}
+  button {{ font: inherit; padding: 6px 12px; border-radius: 8px; border: 1px solid var(--border); cursor: pointer; }}
   @media (max-width: 760px) {{ .layout {{ grid-template-columns: 1fr; }} }}
 </style>
 </head>
@@ -226,7 +383,9 @@ def build_review_html(
    ({summary.get("passed", 0)} passed, {summary.get("failed", 0)} failed, {summary.get("warnings", 0)} warnings)
    &middot; captions: deterministic quality checks; subtitles are never presented as verified speech transcripts.</p>
 <p class="muted">Open the video on each card, read the caption, then approve or reject each clip individually. Nothing on this page publishes anything.</p>
+{sheet_notice}
 {''.join(cards)}
+{_rating_export_section(sheet) if sheet_valid else ''}
 <p class="muted">Also see <a href="validation_report.md">validation_report.md</a> and <a href="validation_report.json">validation_report.json</a>.</p>
 </body>
 </html>

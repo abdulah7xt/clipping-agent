@@ -52,3 +52,76 @@ def test_review_page_reports_overall_validation_and_missing_clips(single_rendere
     html_empty = build_review_html(settings, brief, empty, state=state)
     assert "No clips have been rendered yet" in html_empty
     assert "python -m clipagent run" in html_empty
+
+
+def _write_sheet(out_dir, campaign_id="sheet-camp", candidates=None) -> dict:
+    evaluation = out_dir / "evaluation"
+    evaluation.mkdir(parents=True, exist_ok=True)
+    sheet = {
+        "version": 1,
+        "campaign_id": campaign_id,
+        "candidates": candidates
+        or [{"clip_id": "clip-01", "start": 0.0, "end": 4.0, "total_score": 42.0, "interest_score": 0.7}],
+    }
+    (evaluation / "rating-sheet.json").write_text(json.dumps(sheet), encoding="utf-8")
+    return sheet
+
+
+def test_review_page_explains_when_no_rating_sheet_exists(single_rendered_campaign) -> None:
+    settings, brief, _brief_path, out_dir = _ids(single_rendered_campaign)
+    html = build_review_html(settings, brief, out_dir)
+    assert "No rating sheet yet" in html
+    assert 'id="download-ratings"' not in html
+    assert "data-rating-clip" not in html
+
+
+def test_review_page_rating_controls_export_valid_submission(single_rendered_campaign) -> None:
+    import re
+
+    from clipagent.evaluation import validate_submission
+
+    settings, brief, _brief_path, out_dir = _ids(single_rendered_campaign)
+    sheet = _write_sheet(out_dir, campaign_id=brief.campaign_id)
+    html = build_review_html(settings, brief, out_dir)
+    assert 'id="download-ratings"' in html
+    assert 'data-rating-clip="clip-01"' in html
+    for field in ("interest", "context", "completeness", "redundancy", "comments"):
+        assert f'data-field="{field}"' in html
+    match = re.search(r'<script type="application/json" id="rating-template">(.*?)</script>', html, re.DOTALL)
+    template = json.loads(match.group(1))
+    assert template["campaign_id"] == brief.campaign_id
+    assert [item["clip_id"] for item in template["candidates"]] == ["clip-01"]
+    assert template["candidates"][0]["ratings"]["interest"] is None  # blanks stay blank
+    assert validate_submission(sheet, template)["ok"] is True
+    # Offline, self-contained page: no external scripts or assets.
+    assert "<script src" not in html
+    assert "http://" not in html and "https://" not in html
+
+
+def test_review_page_rejects_invalid_rating_sheet(single_rendered_campaign) -> None:
+    settings, brief, _brief_path, out_dir = _ids(single_rendered_campaign)
+    evaluation = out_dir / "evaluation"
+    evaluation.mkdir(exist_ok=True)
+    (evaluation / "rating-sheet.json").write_text('{"version": 1, "campaign_id": "x", "candidates": "bad"}', encoding="utf-8")
+    html = build_review_html(settings, brief, out_dir)
+    assert "exists but is invalid" in html
+    assert 'id="download-ratings"' not in html
+
+
+def test_review_page_escapes_untrusted_sheet_values(single_rendered_campaign) -> None:
+    settings, brief, _brief_path, out_dir = _ids(single_rendered_campaign)
+    _write_sheet(out_dir, campaign_id="</script><script>alert(1)</script>")
+    html = build_review_html(settings, brief, out_dir)
+    assert "</script><script>alert(1)" not in html
+    assert "\\u003c/script" in html
+
+
+def test_review_page_does_not_change_campaign_artifacts(single_rendered_campaign) -> None:
+    settings, brief, _brief_path, out_dir = _ids(single_rendered_campaign)
+    _write_sheet(out_dir)
+    paths = [out_dir / "state.json", out_dir / "selection.json", out_dir / "evaluation" / "rating-sheet.json"]
+    before = {str(path): path.read_bytes() for path in paths}
+    write_review_page(settings, brief, out_dir)
+    after = {str(path): path.read_bytes() for path in paths}
+    assert before == after
+    assert not (out_dir / "evaluation" / "submissions").exists()
