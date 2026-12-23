@@ -7,6 +7,49 @@ from clipagent.render import RenderError, build_ffmpeg_command, render_clip
 from clipagent.subtitles import build_cues_from_text
 
 
+def _base_args(settings, tmp_path: Path, **kwargs):
+    return build_ffmpeg_command(
+        settings,
+        source=tmp_path / "in.mp4",
+        output=tmp_path / "out.mp4",
+        start=0.0,
+        duration=5.0,
+        width=1080,
+        height=1920,
+        **kwargs,
+    )
+
+
+def test_reframe_defaults_to_previous_center_crop(settings, tmp_path: Path) -> None:
+    args = _base_args(settings, tmp_path)
+    graph = args[args.index("-filter_complex") + 1]
+    assert "force_original_aspect_ratio=increase,crop=1080:1920" in graph
+    assert "gblur" not in graph
+
+
+def test_blur_pad_reframe_keeps_full_frame_over_blurred_background(settings, tmp_path: Path) -> None:
+    args = _base_args(settings, tmp_path, reframe="blur_pad", subtitle_file="captions.ass")
+    graph = args[args.index("-filter_complex") + 1]
+    assert "split=2[bg][fg]" in graph
+    assert "gblur=sigma=24" in graph
+    assert "force_original_aspect_ratio=decrease[fgscaled]" in graph
+    assert "overlay=(W-w)/2:(H-h)/2" in graph
+    assert "subtitles=captions.ass" in graph
+
+
+def test_bad_reframe_mode_is_rejected(settings, tmp_path: Path) -> None:
+    with pytest.raises(RenderError):
+        _base_args(settings, tmp_path, reframe="zoom")
+
+
+def test_motion_reframe_uses_bounded_crop_fraction(settings, tmp_path: Path) -> None:
+    args = _base_args(settings, tmp_path, reframe="motion", crop_fraction=0.25)
+    graph = args[args.index("-filter_complex") + 1]
+    assert "crop=1080:1920:(iw-ow)*0.2500:0" in graph
+    clamped = _base_args(settings, tmp_path, reframe="motion", crop_fraction=2.0)
+    assert "crop=1080:1920:(iw-ow)*1.0000:0" in clamped[clamped.index("-filter_complex") + 1]
+
+
 def test_build_command_with_logo_subtitles_and_audio(settings, tmp_path: Path) -> None:
     logo = tmp_path / "logo.png"
     logo.write_bytes(b"png")
@@ -174,3 +217,68 @@ def test_render_clip_rejects_bad_inputs(settings, synthetic_video: Path, tmp_pat
     out = render_clip(settings, source=synthetic_video, output=tmp_path / "short.mp4", start=0, duration=1.5,
                       width=270, height=480, preset="ultrafast")
     assert abs(probe(settings, out["path"]).duration - 1.5) <= 0.2
+
+def test_build_command_mixes_music_normalizes_and_fades(settings, tmp_path: Path) -> None:
+    music = tmp_path / "song.mp3"
+    music.write_bytes(b"mp3")
+    args = build_ffmpeg_command(
+        settings,
+        source=tmp_path / "in.mp4",
+        output=tmp_path / "out.mp4",
+        start=0,
+        duration=10,
+        width=270,
+        height=480,
+        has_audio=True,
+        music_path=music,
+        music_volume=0.3,
+        normalize_audio=True,
+        loop_music=True,
+        fade_out=2.0,
+    )
+    assert args.count("-filter_complex") == 1  # one merged graph, never two
+    assert args[args.index("-stream_loop") + 1] == "-1"
+    graph = args[args.index("-filter_complex") + 1]
+    assert "[1:a]volume=0.300,atrim=0:10.000,asetpts=PTS-STARTPTS[music]" in graph
+    assert "[0:a][music]amix=inputs=2:duration=longest:dropout_transition=0:normalize=0" in graph
+    assert "loudnorm=I=-16:TP=-1.5:LRA=11" in graph
+    assert "afade=t=out:st=8.000:d=2.000" in graph
+    maps = [args[i + 1] for i, item in enumerate(args) if item == "-map"]
+    assert maps == ["[vout]", "[aout]"]
+
+    # Without music/normalization the command keeps the original audio mapping.
+    plain = build_ffmpeg_command(
+        settings, source=tmp_path / "in.mp4", output=tmp_path / "out.mp4",
+        start=0, duration=5, width=270, height=480, has_audio=True,
+    )
+    assert "0:a:0?" in plain
+
+
+def test_render_clip_with_music_track(settings, synthetic_video, tmp_path: Path) -> None:
+    from clipagent.media import run_command
+
+    music = tmp_path / "music.mp3"
+    proc = run_command(
+        [settings.ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "error",
+         "-f", "lavfi", "-i", "sine=frequency=220:sample_rate=44100:duration=3",
+         "-c:a", "libmp3lame", str(music)],
+        timeout=120,
+    )
+    assert proc.returncode == 0
+
+    info = render_clip(
+        settings, source=synthetic_video, output=tmp_path / "clip.mp4",
+        start=0, duration=2, width=270, height=480,
+        music_path=music, music_volume=0.5, normalize_audio=True, fade_out=0.5,
+    )
+    assert info["music_applied"] is True
+    assert info["music_asset"].endswith("music.mp3")
+    assert info["normalized"] is True
+    probed = probe(settings, tmp_path / "clip.mp4")
+    assert probed.has_audio
+
+    with pytest.raises(RenderError, match="music asset not found"):
+        render_clip(
+            settings, source=synthetic_video, output=tmp_path / "clip2.mp4",
+            start=0, duration=2, width=270, height=480, music_path=tmp_path / "missing.mp3",
+        )

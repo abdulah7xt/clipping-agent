@@ -1,0 +1,151 @@
+"""Human evaluation artifact for candidate rankings.
+
+Reads existing campaign artifacts only. It never re-renders, never invents
+ratings and never touches approval records.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+from .brief import CampaignBrief
+from .util import utc_now
+
+RATING_FIELDS = ("interest", "context", "completeness", "redundancy")
+METHOD_NOTE = (
+    "Scores are relative heuristics, not probabilities. Ratings are for humans; "
+    "leaving them empty is expected until someone reviews the clips."
+)
+
+
+def _blank_ratings() -> dict:
+    return {**{field: None for field in RATING_FIELDS}, "comments": ""}
+
+
+def _quality_by_clip(report: dict) -> dict[str, dict]:
+    result: dict[str, dict] = {}
+    for clip in report.get("clips", []):
+        check = next((item for item in clip.get("checks", []) if item.get("id") == "quality.assessment"), {})
+        details = check.get("details") or {}
+        result[clip.get("clip_id")] = {
+            "valid": bool(clip.get("valid")),
+            "assessment_decision": details.get("decision"),
+            "release_ready": details.get("release_ready"),
+            "warnings": list(details.get("warnings") or []),
+            "hard_failures": list(details.get("hard_failures") or []),
+        }
+    return result
+
+
+def _candidate(clip_id: str, window: dict, quality: dict, meta: dict | None) -> dict:
+    selection = (meta or {}).get("selection") or {}
+    interest = selection.get("interest") or window.get("interest") or {}
+    return {
+        "clip_id": clip_id,
+        "source": window.get("source"),
+        "start": window.get("start"),
+        "end": window.get("end"),
+        "duration": round(float(window.get("end") or 0) - float(window.get("start") or 0), 3),
+        "rank_methods": ["total_score", "interest_score"],
+        "total_score": window.get("score"),
+        "interest_score": interest.get("score"),
+        "interest_components": interest.get("components") or {},
+        "interest_notes": interest.get("notes") or [],
+        "technical_quality": quality,
+        "explanation": window.get("reason") or "",
+        "ratings": _blank_ratings(),
+    }
+
+
+def _balanced_shortlist(candidates: list[dict], top_n: int) -> list[dict]:
+    """Alternate the total-score order and the interest order, de-duplicated."""
+    by_total = sorted(candidates, key=lambda item: (-(item.get("total_score") or 0), item.get("start") or 0))
+    by_interest = sorted(
+        candidates, key=lambda item: (-(item.get("interest_score") or 0), item.get("start") or 0)
+    )
+    seen: set[str] = set()
+    ordered: list[dict] = []
+    for index in range(max(len(by_total), len(by_interest))):
+        for pool in (by_total, by_interest):
+            if index < len(pool):
+                item = pool[index]
+                if item["clip_id"] not in seen:
+                    seen.add(item["clip_id"])
+                    ordered.append(item)
+        if len(ordered) >= top_n:
+            break
+    return ordered[:top_n]
+
+
+def build_evaluation(out_dir: str | Path, brief: CampaignBrief, *, top_n: int = 6) -> dict:
+    """Build an evidence-linked rating sheet from existing artifacts."""
+    out = Path(out_dir)
+    selection = json.loads((out / "selection.json").read_text(encoding="utf-8"))
+    report_path = out / "validation_report.json"
+    report = json.loads(report_path.read_text(encoding="utf-8")) if report_path.is_file() else {}
+    quality = _quality_by_clip(report)
+    metas: dict[str, dict] = {}
+    for clip_json in sorted((out / "clips").glob("*/clip.json")):
+        data = json.loads(clip_json.read_text(encoding="utf-8"))
+        metas[str(data.get("clip_id"))] = data
+    candidates = [
+        _candidate(
+            window.get("clip_id") or f"clip-{index:02d}",
+            window,
+            quality.get(window.get("clip_id") or f"clip-{index:02d}") or {"valid": None},
+            metas.get(window.get("clip_id") or f"clip-{index:02d}"),
+        )
+        for index, window in enumerate(selection.get("selections") or [], start=1)
+    ]
+    candidates = _balanced_shortlist(candidates, top_n)
+    return {
+        "version": 1,
+        "campaign_id": brief.campaign_id,
+        "generated_at": utc_now(),
+        "source": (selection.get("selections") or [{}])[0].get("source"),
+        "method": "balanced shortlist alternating total-score and interest-score order",
+        "note": METHOD_NOTE,
+        "rating_fields": list(RATING_FIELDS),
+        "candidates": candidates,
+        "candidate_count": len(candidates),
+    }
+
+
+def write_evaluation(out_dir: str | Path, artifact: dict) -> tuple[Path, Path]:
+    """Write rating-sheet.json/md into a NEW evaluation folder (never overwrite)."""
+    target = Path(out_dir) / "evaluation"
+    json_path = target / "rating-sheet.json"
+    if json_path.exists():
+        raise FileExistsError(f"refusing to overwrite existing evaluation: {json_path}")
+    target.mkdir(parents=True, exist_ok=True)
+    json_path.write_text(json.dumps(artifact, indent=2), encoding="utf-8")
+    lines = [
+        f"# Candidate rating sheet - {artifact['campaign_id']}",
+        "",
+        f"- Generated: {artifact['generated_at']}",
+        f"- Source: {artifact.get('source')}",
+        f"- Method: {artifact['method']}",
+        f"- Note: {artifact['note']}",
+        "",
+        "Rate each candidate from 1 (poor) to 5 (excellent); leave blank until reviewed.",
+        "",
+        "| # | Clip | Window | Duration | Total | Interest | Technical | Interest rating | Context | Completeness | Redundancy | Comments |",
+        "| ---: | --- | --- | ---: | ---: | ---: | --- | --- | --- | --- | --- | --- |",
+    ]
+    for index, item in enumerate(artifact["candidates"], start=1):
+        technical = item.get("technical_quality") or {}
+        lines.append(
+            f"| {index} | {item['clip_id']} | {item['start']}-{item['end']} | {item['duration']}s | "
+            f"{item.get('total_score')} | {item.get('interest_score')} | "
+            f"{technical.get('assessment_decision') or technical.get('valid')} | "
+            "| | | | |"
+        )
+    lines += ["", "## Explanations", ""]
+    for item in artifact["candidates"]:
+        lines.append(f"- **{item['clip_id']}** ({item['start']}-{item['end']}): {item['explanation']}")
+        if item.get("interest_components"):
+            lines.append(f"  - interest components: {item['interest_components']} {item.get('interest_notes') or ''}")
+    md_path = target / "rating-sheet.md"
+    md_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return json_path, md_path

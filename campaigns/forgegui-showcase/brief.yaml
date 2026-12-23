@@ -1,0 +1,109 @@
+# ForgeGUI MCP Showcase campaign (BloxClips).
+# Create/verify assets first: official ForgeGUI footage/music (or recordings of
+# the five approved showcase games) go into footage/. See NOTES.md.
+# Run from the project root:
+#   .\.venv\Scripts\python.exe -m clipagent run campaigns\forgegui-showcase\brief.yaml
+
+campaign_id: forgegui-showcase
+title: "ForgeGUI MCP Showcase"
+description: "Showcase clips about the ForgeGUI MCP showcase games for Roblox game developers."
+
+# Required readable on-screen text. It must appear in the caption AND in the
+# burned-in subtitle track (the only on-screen text channel this agent has).
+mandatory_phrases:
+  - "ForgeGUI MCP"
+onscreen_phrases:
+  - "ForgeGUI MCP"
+
+# Player-oriented hooks and invented claims. Caption candidates containing any
+# of these are discarded, and validation blocks approval if one slips through.
+banned_phrases:
+  - "player"
+  - "play now"
+  - "level up"
+  - "robux"
+  - "free"
+  - "promo code"
+  - "giveaway"
+  - "join my game"
+  - "subscribe"
+  - "reward"
+  - "gems"
+  - "coins"
+
+# The campaign brief specifies no mandatory hashtags or account mentions.
+hashtags: []
+mentions: []
+
+# No official logo file exists locally yet. Drop it in assets/ and set
+# required: true plus asset: assets/<file> when you have the official logo.
+logo:
+  required: false
+
+footage:
+  allowed_dirs:
+    - footage
+  assets: []
+  authorization:
+    confirmed: true
+    rights_holder: "BloxClips / ForgeGUI campaign owner"
+    note: "Official ForgeGUI campaign footage and music, or recordings of the five approved showcase games only. Verify this rights holder before ingesting."
+  usage_rules:
+    intended_use: "tiktok-and-instagram-reels"
+    allowed_channels:
+      - instagram
+      - tiktok
+    prohibited_uses:
+      - "resale"
+      - "content about non-showcase games"
+      - "paid promotion without approval"
+    allowed_extensions:
+      - ".mp4"
+      - ".mov"
+
+audience:
+  demographics:
+    - "Roblox game developers"
+  geographies: []
+  languages: []
+
+# Both TikTok and Instagram Reels are vertical 9:16.
+aspect_ratio: "9:16"
+
+duration:
+  min: 8
+  max: 30
+
+selection:
+  clip_count: 3
+  scene_threshold: 0.3
+  # variations: 2   # render N genuinely different clips per selected window
+
+# Subtitles are what places "ForgeGUI MCP" on screen; keep them enabled.
+subtitles_enabled: true
+
+# Optional local speech-to-text. No STT engine or model is installed here, so
+# leaving this false keeps the honest caption/sidecar subtitle provenance.
+transcribe_audio: false
+
+export:
+  fps: 30
+  crf: 23
+  preset: veryfast
+  audio_bitrate: "128k"
+
+# Separate official music track, mixed under the footage audio.
+audio:
+  # Pick one official track from music/Music/<Genre>/, e.g.:
+  # music: "music/Music/Hype & Upbeat/WE ON GO - BIA.mp3"
+  # music_volume: 0.25
+  # normalize: true
+  loop_music: true
+  fade_out: 1.0
+
+caption:
+  max_length: 2200
+  tone: "developer-focused, factual and concise; speak to Roblox game developers"
+  templates:
+    - "{title}: {phrase} for Roblox game developers."
+    - "{phrase} showcase for Roblox game developers - {title}."

@@ -213,6 +213,82 @@ def _resolve_targets(state: dict, clip_ids: list[str] | None) -> list[str]:
     return targets
 
 
+QUALITY_CHECK_ID = "quality.assessment"
+
+
+def _quality_gate(out_dir: Path, clip_id: str) -> dict:
+    """Read the existing quality.assessment check - no parallel quality system."""
+    report_path = Path(out_dir) / "validation_report.json"
+    if not report_path.is_file():
+        return {}
+    try:
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    for clip in report.get("clips", []):
+        if clip.get("clip_id") != clip_id:
+            continue
+        for check in clip.get("checks", []):
+            if check.get("id") == QUALITY_CHECK_ID:
+                details = check.get("details") or {}
+                return {
+                    "status": check.get("status"),
+                    "decision": details.get("decision") or "UNKNOWN",
+                    "release_ready": details.get("release_ready"),
+                    "warnings": list(details.get("warnings") or []),
+                    "hard_failures": list(details.get("hard_failures") or []),
+                }
+    return {}
+
+
+def _quality_block_reason(clip_id: str, gate: dict) -> str:
+    decision = gate.get("decision")
+    if decision == "REJECT":
+        return (
+            f"{clip_id}: quality assessment is REJECT (hard failures: "
+            f"{', '.join(gate.get('hard_failures') or []) or 'see validation report'}). "
+            "Approval is blocked; fix the hard failures first."
+        )
+    warnings = ", ".join(gate.get("warnings") or []) or "see validation report"
+    return (
+        f"{clip_id}: quality assessment is REVISE (warnings: {warnings}). "
+        "Review the clip, then re-run with --accept-quality-review to approve it explicitly."
+    )
+
+
+def _has_quality_ack(entry: dict) -> bool:
+    record = ((entry.get("approval") or {}).get("quality_acknowledgement")) or {}
+    return bool(record.get("decision"))
+
+
+def _record_quality_ack(entry: dict, gate: dict, *, approved_by: str, at: str | None = None) -> None:
+    approval = entry.setdefault("approval", {"by": approved_by, "at": at or utc_now()})
+    approval["quality_acknowledgement"] = {
+        "decision": gate.get("decision"),
+        "warnings": list(gate.get("warnings") or []),
+        "hard_failures": list(gate.get("hard_failures") or []),
+        "accepted_by": approved_by,
+        "accepted_at": at or utc_now(),
+    }
+
+
+def _require_quality_ack(out_dir: Path, state: dict, clip_ids: list[str]) -> None:
+    """Shared safeguard for export/publish: a REVISE clip needs a recorded ack."""
+    problems: list[str] = []
+    for clip_id in clip_ids:
+        gate = _quality_gate(out_dir, clip_id)
+        if not gate or gate.get("decision") not in {"READY_FOR_HUMAN_REVIEW", "REVISE", "REJECT"}:
+            problems.append(
+                f"{clip_id}: no valid quality assessment is recorded; run validate before export/publish"
+            )
+        elif gate.get("decision") == "REJECT":
+            problems.append(_quality_block_reason(clip_id, gate))
+        elif gate.get("decision") == "REVISE" and not _has_quality_ack(state["clips"][clip_id]):
+            problems.append(_quality_block_reason(clip_id, gate))
+    if problems:
+        raise WorkflowError("\n".join(problems))
+
+
 def approve_clips(
     settings: Settings,
     brief: CampaignBrief,
@@ -220,6 +296,7 @@ def approve_clips(
     clip_ids: list[str] | None = None,
     *,
     approved_by: str = "cli-user",
+    accept_quality_review: bool = False,
 ) -> dict:
     """Approve validated clips (all clips when clip_ids is None)."""
     out_dir = campaign_out_dir(settings, brief.campaign_id)
@@ -230,12 +307,19 @@ def approve_clips(
     to_approve: list[str] = []
     already: list[str] = []
     already_published: list[str] = []
+    acknowledged: list[str] = []
+    quality_gates: dict[str, dict] = {}
     for clip_id in targets:
         entry = state["clips"][clip_id]
         status = entry.get("status")
         if status == STATUS_PUBLISHED:
             already_published.append(clip_id)
         elif status in REAPPROVABLE_STATUSES:
+            if accept_quality_review:
+                gate = _quality_gate(out_dir, clip_id)
+                if gate.get("decision") == "REVISE" and not _has_quality_ack(entry):
+                    _record_quality_ack(entry, gate, approved_by=approved_by)
+                    acknowledged.append(clip_id)
             already.append(clip_id)
         elif status == STATUS_REJECTED:
             rejection = entry.get("rejection") or {}
@@ -245,7 +329,14 @@ def approve_clips(
                 f"or restore it (python -m clipagent restore <brief> --clip {clip_id}) before approving."
             )
         elif status == STATUS_VALIDATED and (entry.get("validation") or {}).get("valid"):
-            to_approve.append(clip_id)
+            gate = _quality_gate(out_dir, clip_id)
+            if gate.get("decision") == "REJECT":
+                errors.append(_quality_block_reason(clip_id, gate))
+            elif gate.get("decision") == "REVISE" and not accept_quality_review:
+                errors.append(_quality_block_reason(clip_id, gate))
+            else:
+                quality_gates[clip_id] = gate
+                to_approve.append(clip_id)
         else:
             errors.extend(_failure_lines(out_dir, clip_id))
 
@@ -254,14 +345,26 @@ def approve_clips(
             "Cannot approve clip(s) that have not passed validation. Fix these first:\n- " + "\n- ".join(errors)
         )
 
+    if acknowledged:
+        save_state(out_dir, state)
+
     if to_approve:
         at = utc_now()
         for clip_id in to_approve:
             entry = state["clips"][clip_id]
             entry["status"] = STATUS_APPROVED
             entry["approval"] = {"by": approved_by, "at": at}
+            gate = quality_gates.get(clip_id) or {}
+            if gate.get("decision") == "REVISE":
+                _record_quality_ack(entry, gate, approved_by=approved_by, at=at)
         save_state(out_dir, state)
-    return {"out_dir": str(out_dir), "approved": to_approve, "already_approved": already, "already_published": already_published}
+    return {
+        "out_dir": str(out_dir),
+        "approved": to_approve,
+        "already_approved": already,
+        "already_published": already_published,
+        "acknowledged": acknowledged,
+    }
 
 
 def _invalidate_export(out_dir: Path, brief: CampaignBrief, state: dict) -> bool:
@@ -456,6 +559,11 @@ def edit_clip_caption(
         if logo_path is None:
             logo_error = f"logo asset not found: {brief.logo.asset or '(logo.asset not set)'}"
     has_audio = bool(source_info.get("has_audio", (meta.get("media") or {}).get("has_audio", True)))
+    music_path = brief.resolve_asset(brief.audio.music, brief_path.parent)
+    music_error: str | None = None
+    if brief.audio.music and (music_path is None or not music_path.is_file()):
+        music_error = f"music asset not found: {brief.audio.music}"
+        music_path = None
 
     try:
         render_info = render_clip(
@@ -476,6 +584,11 @@ def edit_clip_caption(
             logo_width_fraction=brief.logo.width_fraction,
             logo_opacity=brief.logo.opacity,
             has_audio=has_audio,
+            music_path=music_path,
+            music_volume=brief.audio.music_volume,
+            normalize_audio=brief.audio.normalize,
+            loop_music=brief.audio.loop_music,
+            fade_out=brief.audio.fade_out,
         )
     except RenderError as exc:
         raise WorkflowError(f"Re-rendering {clip_id} failed: {exc}") from exc
@@ -499,9 +612,16 @@ def edit_clip_caption(
             "subtitle_cues": int(render_info["subtitle_cues"]),
             "subtitle_source": provenance["source"],
             "subtitle_provenance": provenance,
+            "subtitle_text": " ".join(cue.text for cue in cues),
             "logo_applied": bool(render_info["logo_applied"]),
             "logo_asset": render_info["logo_asset"],
             "logo_error": logo_error,
+            "music_configured": bool(brief.audio.music),
+            "music_applied": bool(render_info["music_applied"]),
+            "music_asset": render_info["music_asset"],
+            "music_error": music_error,
+            "music_volume": brief.audio.music_volume,
+            "audio_normalized": bool(render_info["normalized"]),
         }
     )
     meta["render"] = render_meta
@@ -607,6 +727,8 @@ def export_clips(
         targets = approved
     else:
         targets = _select_publishable(state, clip_ids, allow_published=False)
+
+    _require_quality_ack(out_path, state, targets)
 
     export_dir = out_path / "export"
     if export_dir.exists():
@@ -768,6 +890,7 @@ def publish_campaign(
         }
 
     targets = _select_publishable(state, clip_ids, allow_published=True)
+    _require_quality_ack(out_path, state, targets)
     log = _load_publish_log(out_path)
     session = http
     if session is None:

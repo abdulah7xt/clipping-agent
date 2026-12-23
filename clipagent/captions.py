@@ -80,6 +80,7 @@ SEVERE_QUALITY_ISSUES = (
     "placeholder text",
     "duplicate sentence",
     "duplicate of an earlier clip caption",
+    "banned phrase",
 )
 
 
@@ -291,6 +292,10 @@ def _assess_text(
         if phrase in lowered:
             score -= 10
             issues.append(f"generic phrase: {phrase}")
+    for phrase in brief.banned_phrases:
+        if contains_phrase(body, phrase):
+            score -= 40
+            issues.append(f"banned phrase: {phrase}")
     for pattern in _PLACEHOLDER_PATTERNS:
         if pattern.search(body):
             score -= 40
@@ -491,6 +496,14 @@ def _compose(
         parts.append(hashtags_line)
     text = "\n\n".join(parts).strip()
 
+    banned_found = [phrase for phrase in brief.banned_phrases if contains_phrase(text, phrase)]
+    if banned_found:
+        warnings.append(
+            "caption contains banned phrase(s): "
+            + ", ".join(banned_found)
+            + "; rewrite the caption (validation will block approval)"
+        )
+
     final_quality = assess_caption_quality(brief, text)
     if quality is None:
         quality_payload = dict(final_quality)
@@ -572,6 +585,8 @@ def _build_prompt(
         lines.append(f"Description: {brief.description.strip()}")
     if brief.mandatory_phrases:
         lines.append("Include these phrases verbatim when possible: " + " | ".join(brief.mandatory_phrases))
+    if brief.banned_phrases:
+        lines.append("Never use these words or phrases: " + " | ".join(brief.banned_phrases))
     attribution = brief.footage.usage_rules.attribution.strip()
     if attribution:
         lines.append(f"Footage credit that must appear: {attribution}")

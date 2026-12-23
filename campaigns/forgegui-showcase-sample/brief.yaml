@@ -1,0 +1,94 @@
+# ForgeGUI Showcase - one-off sample Reel draft.
+# Derived from campaigns/forgegui-showcase/brief.yaml for a single 9:16 draft.
+# Uses only the official footage/music already downloaded under
+# campaigns/forgegui-showcase/. Nothing here is published.
+#
+# Run from the project root:
+#   .\.venv\Scripts\python.exe -m clipagent run campaigns\forgegui-showcase-sample\brief.yaml
+
+campaign_id: forgegui-showcase-sample
+title: "ForgeGUI MCP Showcase"
+description: "Showcase clips about the ForgeGUI MCP showcase games for Roblox game developers."
+
+mandatory_phrases:
+  - "ForgeGUI MCP"
+onscreen_phrases:
+  - "ForgeGUI MCP"
+
+banned_phrases:
+  - "player"
+  - "play now"
+  - "level up"
+  - "robux"
+  - "free"
+  - "promo code"
+  - "giveaway"
+  - "join my game"
+  - "subscribe"
+  - "reward"
+  - "gems"
+  - "coins"
+
+hashtags: []
+mentions: []
+
+logo:
+  required: false
+
+footage:
+  allowed_dirs:
+    - "../forgegui-showcase/footage/Gameplay 4K/Titan Slayers"
+  assets:
+    - "../forgegui-showcase/footage/Gameplay 4K/Titan Slayers/Titan Slayers 1.mp4"
+  authorization:
+    confirmed: true
+    rights_holder: "BloxClips / ForgeGUI campaign owner"
+    note: "Official ForgeGUI campaign footage and music, or recordings of the five approved showcase games only. Verify this rights holder before ingesting."
+  usage_rules:
+    intended_use: "tiktok-and-instagram-reels"
+    allowed_channels:
+      - instagram
+      - tiktok
+    prohibited_uses:
+      - "resale"
+      - "content about non-showcase games"
+      - "paid promotion without approval"
+    allowed_extensions:
+      - ".mp4"
+      - ".mov"
+
+audience:
+  demographics:
+    - "Roblox game developers"
+
+aspect_ratio: "9:16"
+
+duration:
+  min: 12
+  max: 15
+
+selection:
+  clip_count: 1
+  scene_threshold: 0.3
+
+subtitles_enabled: true
+transcribe_audio: false
+
+export:
+  fps: 30
+  crf: 23
+  preset: veryfast
+  audio_bitrate: "128k"
+
+audio:
+  music: "../forgegui-showcase/music/Music/Hype & Upbeat/WE ON GO - BIA.mp3"
+  music_volume: 0.25
+  normalize: true
+  loop_music: true
+  fade_out: 1.0
+
+caption:
+  max_length: 2200
+  tone: "developer-focused, factual and concise; speak to Roblox game developers"
+  templates:
+    - "me and bro said we'd make a Roblox game... now look what we built with ForgeGUI MCP."

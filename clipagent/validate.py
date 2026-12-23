@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -34,6 +35,15 @@ MIN_VIDEO_BYTES = 1024
 REQUIRED_VIDEO_CODEC = "h264"
 REQUIRED_PIX_FMT = "yuv420p"
 CAPTION_HARD_LIMIT = 2200
+
+# Audio peak/clipping gate (dBFS).
+AUDIO_PEAK_FAIL_DB = -0.1
+AUDIO_PEAK_WARN_DB = -1.0
+
+# Subtitle timing gates.
+SUBTITLE_COVERAGE_FAIL = 0.5
+SUBTITLE_COVERAGE_WARN = 0.8
+BRANDING_MIN_SECONDS = 2.0
 
 
 @dataclass
@@ -124,6 +134,108 @@ def _rendered_quality(settings: Settings, path: Path, info: MediaInfo) -> Qualit
 
 def _seconds(value: float) -> str:
     return f"{max(0.0, value):.2f}s"
+
+
+# --- Phase 3 gate helpers (pure, unit-tested) -----------------------------
+
+
+def classify_audio_peak(peak_db: float | None) -> tuple[str, str]:
+    """Classify the measured audio peak as pass/warn/fail."""
+    if peak_db is None:
+        return "warn", "Audio peak level could not be measured."
+    if peak_db >= AUDIO_PEAK_FAIL_DB:
+        return "fail", f"Audio is clipping or at full scale (peak {peak_db:g} dBFS)."
+    if peak_db >= AUDIO_PEAK_WARN_DB:
+        return "warn", f"Audio peak is close to full scale (peak {peak_db:g} dBFS)."
+    return "pass", f"No audio clipping (peak {peak_db:g} dBFS)."
+
+
+_ASS_TIME_RE = re.compile(r"^(\d+):(\d{2}):(\d{2})\.(\d{2})$")
+
+
+def _ass_seconds(value: str) -> float | None:
+    match = _ASS_TIME_RE.match(value.strip())
+    if not match:
+        return None
+    hours, minutes, seconds, centiseconds = (int(part) for part in match.groups())
+    return hours * 3600 + minutes * 60 + seconds + centiseconds / 100.0
+
+
+def parse_ass_cues(text: str) -> list[tuple[float, float, str]]:
+    """Extract (start, end, text) from ASS Dialogue lines."""
+    cues: list[tuple[float, float, str]] = []
+    for line in (text or "").splitlines():
+        if not line.startswith("Dialogue:"):
+            continue
+        parts = line.split(",", 9)
+        if len(parts) < 10:
+            continue
+        start = _ass_seconds(parts[1])
+        end = _ass_seconds(parts[2])
+        cue_text = parts[9].strip()
+        if start is not None and end is not None and end > start and cue_text:
+            cues.append((start, end, cue_text))
+    return cues
+
+
+def cue_coverage(cues: list[tuple[float, float, str]], duration: float) -> float:
+    """Fraction of the clip covered by at least one subtitle cue."""
+    if duration <= 0:
+        return 0.0
+    intervals = sorted(
+        (max(0.0, start), min(duration, end)) for start, end, _text in cues if end > start
+    )
+    covered = 0.0
+    current_start: float | None = None
+    current_end = 0.0
+    for start, end in intervals:
+        if current_start is None or start > current_end:
+            if current_start is not None:
+                covered += current_end - current_start
+            current_start, current_end = start, end
+        else:
+            current_end = max(current_end, end)
+    if current_start is not None:
+        covered += current_end - current_start
+    return min(1.0, covered / duration)
+
+
+def phrase_visible_seconds(cues: list[tuple[float, float, str]], phrase: str) -> float:
+    return sum(end - start for start, end, text in cues if contains_phrase(text, phrase))
+
+
+def classify_coverage(ratio: float) -> tuple[str, str]:
+    if ratio < SUBTITLE_COVERAGE_FAIL:
+        return (
+            "fail",
+            f"Subtitle cues cover only {ratio:.0%} of the clip (minimum {SUBTITLE_COVERAGE_FAIL:.0%}).",
+        )
+    if ratio < SUBTITLE_COVERAGE_WARN:
+        return (
+            "warn",
+            f"Subtitle cues cover {ratio:.0%} of the clip (recommended {SUBTITLE_COVERAGE_WARN:.0%}+).",
+        )
+    return "pass", f"Subtitle cues cover {ratio:.0%} of the clip."
+
+
+def summarize_branding(
+    cues: list[tuple[float, float, str]], phrases: list[str]
+) -> tuple[str, str, dict]:
+    """Worst-case status for how long each required on-screen phrase is visible."""
+    if not phrases:
+        return "pass", "No mandatory on-screen text is configured.", {}
+    visible = {phrase: round(phrase_visible_seconds(cues, phrase), 2) for phrase in phrases}
+    worst = min(visible.values())
+    summary = "; ".join(f'"{phrase}" {seconds:g}s' for phrase, seconds in visible.items())
+    if worst <= 0:
+        return "fail", f"Required on-screen text is never fully visible: {summary}.", visible
+    if worst < BRANDING_MIN_SECONDS:
+        return (
+            "warn",
+            f"Required on-screen text is visible for less than {BRANDING_MIN_SECONDS:g}s: {summary}.",
+            visible,
+        )
+    return "pass", f"Required on-screen text is visible: {summary}.", visible
 
 
 def validate_clip(
@@ -354,6 +466,28 @@ def validate_clip(
                     details={"mean_db": quality.audio_mean_db, "peak_db": peak_db},
                 )
 
+            if not info.has_audio:
+                c.add("media.audio_peak", True, "Audio peak check skipped (no audio track).")
+            else:
+                peak_status, peak_message = classify_audio_peak(
+                    quality.audio_max_db if not quality.audio_error else None
+                )
+                c.add(
+                    "media.audio_peak",
+                    peak_status == "pass",
+                    peak_message,
+                    fix=(
+                        "Lower the music/footage volume or normalize the mix so the peak stays "
+                        f"below {AUDIO_PEAK_WARN_DB:g} dBFS, then re-render."
+                    ),
+                    warn=peak_status == "warn",
+                    details={
+                        "peak_db": quality.audio_max_db,
+                        "fail_at_or_above": AUDIO_PEAK_FAIL_DB,
+                        "warn_at_or_above": AUDIO_PEAK_WARN_DB,
+                    },
+                )
+
     # --- footage provenance --------------------------------------------
     auth_ok = brief.footage.authorization.is_authorized()
     c.add(
@@ -466,9 +600,38 @@ def validate_clip(
             details={"asset": logo_asset, "applied": logo_applied},
         )
 
+    # --- separate music track --------------------------------------------
+    music_configured = bool(brief.audio.music)
+    music_applied = bool(render.get("music_applied"))
+    music_error = render.get("music_error")
+    if music_configured:
+        c.add(
+            "media.music",
+            music_applied,
+            f"Music track applied at volume {render.get('music_volume')}"
+            + (", audio normalized" if render.get("audio_normalized") else "")
+            + "."
+            if music_applied
+            else f"The brief specifies a music track but it was not applied{f': {music_error}' if music_error else '.'}",
+            fix="Place the music file at audio.music (relative to the campaign folder) and re-render this clip.",
+            details={"configured": True, "applied": music_applied, "asset": render.get("music_asset")},
+        )
+    else:
+        c.add("media.music", True, "No separate music track is configured.")
+
     # --- subtitles ------------------------------------------------------
     if not brief.subtitles_enabled:
         c.add("subtitles.burned", True, "Subtitles are disabled by the brief.")
+        if brief.onscreen_phrases:
+            c.add(
+                "subtitles.required_text",
+                False,
+                "The brief requires on-screen text, but subtitles are disabled.",
+                fix="Set subtitles_enabled: true (the burned subtitle track is the only on-screen text channel), then re-render.",
+                details={"required": list(brief.onscreen_phrases)},
+            )
+        else:
+            c.add("subtitles.required_text", True, "No mandatory on-screen text is configured.")
     else:
         sub_applied = bool(render.get("subtitles_applied"))
         cue_count = int(render.get("subtitle_cues") or 0)
@@ -489,27 +652,138 @@ def validate_clip(
             fix="Provide non-empty caption text or a sidecar .srt next to the footage and re-render (or set subtitles_enabled: false).",
         )
         if sub_applied and cue_count >= 1:
+            provenance_record = render.get("subtitle_provenance") or {}
+            verified = bool(provenance_record.get("verified_against_speech"))
             if sub_source in {"sidecar_srt", "sidecar"}:
                 provenance_message = (
                     "Subtitle cues come from an author-supplied SRT sidecar; they were not verified "
-                    "against speech because no speech-to-text engine is available."
+                    "against speech because no speech-to-text engine was used."
+                )
+            elif sub_source in {"speech_transcription", "stt"}:
+                provenance_message = (
+                    "Subtitle cues were transcribed from the clip audio by a local speech-to-text "
+                    "engine; they are speech-derived but may contain recognition errors."
                 )
             elif sub_source in {"caption_text", "caption"}:
                 provenance_message = (
                     "Subtitle cues were timed from the caption text, not transcribed from speech. "
-                    "No speech-to-text engine is available, so dialogue is never invented or presented as transcribed."
+                    "No speech-to-text engine was used, so dialogue is never invented or presented as transcribed."
                 )
             else:
                 provenance_message = (
-                    "Subtitle provenance is unknown; no speech-to-text engine is available, so any "
-                    "dialogue should be treated as unverified."
+                    "Subtitle provenance is unknown; treat any dialogue shown as unverified."
                 )
             c.add(
                 "subtitles.provenance",
                 True,
                 provenance_message,
-                details={"source": sub_source, "verified_against_speech": False, "speech_to_text_available": False},
+                details={
+                    "source": sub_source,
+                    "verified_against_speech": verified,
+                    "transcript": bool(provenance_record.get("transcript")),
+                },
             )
+
+        # Required on-screen text: the only on-screen text channel is the burned
+        # subtitle track, so verify the phrases appear there. Pixel-level
+        # legibility cannot be verified without OCR and is reported as such.
+        if brief.onscreen_phrases:
+            subtitle_text = str(render.get("subtitle_text") or "")
+            missing_onscreen = [
+                phrase for phrase in brief.onscreen_phrases if not contains_phrase(subtitle_text, phrase)
+            ]
+            if not sub_applied or cue_count < 1:
+                c.add(
+                    "subtitles.required_text",
+                    False,
+                    "The brief requires on-screen text, but no subtitles were burned in.",
+                    fix="Keep subtitles_enabled: true (or add a sidecar .srt) and re-render so the required text appears on screen.",
+                    details={"required": list(brief.onscreen_phrases)},
+                )
+            elif not subtitle_text:
+                c.add(
+                    "subtitles.required_text",
+                    False,
+                    "Burned-in subtitle text was not recorded in the clip metadata, so on-screen presence of the required text cannot be verified.",
+                    fix="Re-render with this version of the agent (python -m clipagent run <brief>) so the subtitle text is recorded.",
+                    warn=True,
+                    details={"required": list(brief.onscreen_phrases)},
+                )
+            elif missing_onscreen:
+                c.add(
+                    "subtitles.required_text",
+                    False,
+                    "Required on-screen text missing from the burned-in subtitles: "
+                    + "; ".join(f'"{phrase}"' for phrase in missing_onscreen)
+                    + ".",
+                    fix=(
+                        "Edit the caption so the phrase is included "
+                        "(python -m clipagent caption <brief> --clip <clip> --text \"...\"), then re-validate; "
+                        "or provide a sidecar .srt containing it."
+                    ),
+                    details={"missing": missing_onscreen, "required": list(brief.onscreen_phrases)},
+                )
+            else:
+                c.add(
+                    "subtitles.required_text",
+                    True,
+                    "Required on-screen text appears in the burned-in subtitle text. "
+                    "Actual legibility is not OCR-verified - watch the clip before approving.",
+                    details={"required": list(brief.onscreen_phrases)},
+                )
+        else:
+            c.add("subtitles.required_text", True, "No mandatory on-screen text is configured.")
+
+        # Subtitle timing gates: coverage and branding visibility.
+        duration = (
+            float(info.duration)
+            if info is not None
+            else float((meta.get("media") or {}).get("duration") or 0.0)
+        )
+        ass_path = media_path.parent / "captions.ass"
+        cues: list[tuple[float, float, str]] = []
+        if ass_path.is_file():
+            try:
+                cues = parse_ass_cues(ass_path.read_text(encoding="utf-8"))
+            except OSError:
+                cues = []
+        if not cues:
+            c.add(
+                "subtitles.coverage",
+                False,
+                "Subtitle cue timings could not be read from captions.ass.",
+                fix="Re-render with subtitles enabled so captions.ass is written next to the clip.",
+                warn=True,
+            )
+        else:
+            coverage = cue_coverage(cues, duration)
+            coverage_status, coverage_message = classify_coverage(coverage)
+            c.add(
+                "subtitles.coverage",
+                coverage_status == "pass",
+                coverage_message,
+                fix="Extend the caption text or cue timing so subtitles cover more of the clip, then re-render.",
+                warn=coverage_status == "warn",
+                details={
+                    "coverage": round(coverage, 4),
+                    "duration": round(duration, 3),
+                    "cue_count": len(cues),
+                },
+            )
+        branding_status, branding_message, branding_details = summarize_branding(
+            cues, list(brief.onscreen_phrases)
+        )
+        c.add(
+            "subtitles.branding_duration",
+            branding_status == "pass",
+            branding_message,
+            fix=(
+                "Keep each required phrase in one cue for at least "
+                f"{BRANDING_MIN_SECONDS:g} seconds, then re-render."
+            ),
+            warn=branding_status == "warn",
+            details=branding_details,
+        )
 
     # --- caption --------------------------------------------------------
     cap_text = str(caption.get("text") or "")
@@ -560,6 +834,21 @@ def validate_clip(
             + ". Then re-run: python -m clipagent validate <brief>"
         ),
         details={"missing": missing_phrases, "required": list(brief.mandatory_phrases)},
+    )
+
+    found_banned = [phrase for phrase in brief.banned_phrases if contains_phrase(cap_text, phrase)]
+    banned_ok = not found_banned
+    c.add(
+        "caption.banned_phrases",
+        banned_ok,
+        "No banned phrases are present in the caption."
+        if banned_ok
+        else "Caption contains banned phrase(s): " + "; ".join(f'"{p}"' for p in found_banned) + ".",
+        fix=(
+            "Remove or rewrite the banned phrase(s) and re-run validate, or edit the caption: "
+            f'python -m clipagent caption <brief> --clip {clip_id} --text "..."'
+        ),
+        details={"found": found_banned, "banned": list(brief.banned_phrases)},
     )
 
     cap_folded = cap_text.casefold()
@@ -664,6 +953,11 @@ def validate_global(
         asset_path = asset_raw if asset_raw.is_absolute() else campaign_dir / asset_raw
         if not asset_path.is_file():
             missing_assets.append(f"footage asset {raw}")
+    if brief.audio.music:
+        music_raw = Path(brief.audio.music)
+        music_file = music_raw if music_raw.is_absolute() else campaign_dir / music_raw
+        if not music_file.is_file():
+            missing_assets.append(f"music asset {brief.audio.music}")
     checks.add(
         "campaign.required_assets",
         not missing_assets,
@@ -718,6 +1012,34 @@ def validate_campaign(
             )
         else:
             clip_results.append(validate_clip(settings, brief, campaign_dir, out_dir, meta))
+
+    # Mandatory evidence-based quality gate before a clip is ready for human review.
+    from .quality_assessment import assess_clip, assessment_gate_status, write_assessment
+
+    for meta, clip_result in zip(clip_metas, clip_results):
+        if "_load_error" in meta:
+            continue
+        assessment = assess_clip(settings, brief, campaign_dir, out_dir, meta)
+        write_assessment(out_dir, assessment)
+        decision = assessment["decision"]
+        gate_status = assessment_gate_status(decision)
+        clip_result["checks"].append(
+            {
+                "id": "quality.assessment",
+                "status": gate_status,
+                "message": f"Quality assessment decision: {decision}.",
+                "details": {
+                    "decision": decision,
+                    "release_ready": assessment["release_ready"],
+                    "hard_failures": assessment["hard_failures"],
+                    "warnings": assessment["warnings"],
+                    "not_assessed": assessment["not_assessed"],
+                    "report": "quality-assessment.json",
+                },
+            }
+        )
+        if gate_status == "fail":
+            clip_result["valid"] = False
 
     globals_ = validate_global(brief, campaign_dir, out_dir, clip_results)
     all_checks: list[dict] = [check.to_dict() for check in globals_]

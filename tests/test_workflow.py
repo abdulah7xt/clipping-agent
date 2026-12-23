@@ -100,7 +100,7 @@ def test_approve_flow_and_unknown_clips(single_rendered_campaign) -> None:
     assert state["clips"]["clip-01"]["status"] == STATUS_VALIDATED
     assert state["clips"]["clip-01"]["approval"] is None
 
-    result = approve_clips(settings, brief, brief_path, ["clip-01"], approved_by="tester")
+    result = approve_clips(settings, brief, brief_path, ["clip-01"], approved_by="tester", accept_quality_review=True)
     assert result["approved"] == ["clip-01"]
     assert result["already_approved"] == []
     reloaded = load_state(out_dir)
@@ -109,11 +109,11 @@ def test_approve_flow_and_unknown_clips(single_rendered_campaign) -> None:
     assert entry["approval"]["by"] == "tester"
     assert entry["approval"]["at"]
 
-    again = approve_clips(settings, brief, brief_path, None)
+    again = approve_clips(settings, brief, brief_path, None, accept_quality_review=True)
     assert again["approved"] == [] and again["already_approved"] == ["clip-01"]
 
     with pytest.raises(WorkflowError, match="Unknown clip"):
-        approve_clips(settings, brief, brief_path, ["clip-99"])
+        approve_clips(settings, brief, brief_path, ["clip-99"], accept_quality_review=True)
 
 
 def test_invalid_clip_cannot_be_approved_and_revalidation_controls_state(render_campaign) -> None:
@@ -131,7 +131,7 @@ def test_invalid_clip_cannot_be_approved_and_revalidation_controls_state(render_
     assert state["clips"]["clip-01"]["status"] == STATUS_DRAFT
 
     with pytest.raises(WorkflowError) as excinfo:
-        approve_clips(settings, brief, brief_path, None)
+        approve_clips(settings, brief, brief_path, None, accept_quality_review=True)
     message = str(excinfo.value)
     assert "Cannot approve" in message
     assert "branding.logo" in message and "Fix:" in message and "assets/missing-logo.png" in message
@@ -153,7 +153,7 @@ def test_invalid_clip_cannot_be_approved_and_revalidation_controls_state(render_
             chk.pop("fix", None)
     state = sync_state_with_report(out_dir, load_state(out_dir), valid_report, brief_path)
     assert state["clips"]["clip-01"]["status"] == STATUS_VALIDATED
-    assert approve_clips(settings, brief, brief_path, None)["approved"] == ["clip-01"]
+    assert approve_clips(settings, brief, brief_path, None, accept_quality_review=True)["approved"] == ["clip-01"]
     assert load_state(out_dir)["clips"]["clip-01"]["status"] == STATUS_APPROVED
 
     # ...and a failing re-validation downgrades an approved clip.
@@ -161,7 +161,7 @@ def test_invalid_clip_cannot_be_approved_and_revalidation_controls_state(render_
     assert state["clips"]["clip-01"]["status"] == STATUS_DRAFT
     assert state["clips"]["clip-01"]["approval"] is None
     with pytest.raises(WorkflowError, match="branding.logo"):
-        approve_clips(settings, brief, brief_path, None)
+        approve_clips(settings, brief, brief_path, None, accept_quality_review=True)
 
 
 def test_export_requires_approval_and_builds_package(single_rendered_campaign) -> None:
@@ -172,7 +172,7 @@ def test_export_requires_approval_and_builds_package(single_rendered_campaign) -
         export_clips(settings, brief, out_dir, load_state(out_dir), clip_ids=["clip-01"])
     assert not (out_dir / "export").exists()
 
-    approve_clips(settings, brief, brief_path, None, approved_by="exporter")
+    approve_clips(settings, brief, brief_path, None, approved_by="exporter", accept_quality_review=True)
     result = export_clips(settings, brief, out_dir, load_state(out_dir))
     assert result["clips"] == ["clip-01"]
     export_dir = Path(result["export_dir"])
@@ -233,7 +233,7 @@ def test_publish_refused_without_approval_and_falls_back_without_config(single_r
     assert boom.calls == 0
     assert not (out_dir / "publish_log.json").exists()
 
-    approve_clips(settings, brief, brief_path, None)
+    approve_clips(settings, brief, brief_path, None, accept_quality_review=True)
     result = publish_campaign(settings, brief, out_dir, load_state(out_dir), http=boom)
     assert result["mode"] == "export_fallback"
     assert boom.calls == 0
@@ -248,7 +248,7 @@ def test_publish_refused_without_approval_and_falls_back_without_config(single_r
     assert not (out_dir / "publish_log.json").exists()
 
     # Even with full credentials, --dry-run never touches the network.
-    approve_clips(settings, brief, brief_path, ["clip-01"])
+    approve_clips(settings, brief, brief_path, ["clip-01"], accept_quality_review=True)
     dry = publish_campaign(ready, brief, out_dir, load_state(out_dir), dry_run=True, http=boom)
     assert dry["mode"] == "export_fallback"
     assert dry["reasons"] == ["dry-run requested"]
@@ -258,7 +258,7 @@ def test_publish_refused_without_approval_and_falls_back_without_config(single_r
 
 def test_publish_success_duplicate_guard_and_token_not_persisted(single_rendered_campaign, tmp_path: Path) -> None:
     settings, brief, brief_path, out_dir = _ids(single_rendered_campaign)
-    approve_clips(settings, brief, brief_path, None)
+    approve_clips(settings, brief, brief_path, None, accept_quality_review=True)
     ready = ready_settings(tmp_path)
     token = ready.ig_access_token
     session = FakeSession(
@@ -302,7 +302,7 @@ def test_publish_success_duplicate_guard_and_token_not_persisted(single_rendered
 
 def test_publish_failure_records_scrubbed_error_and_allows_retry(single_rendered_campaign, tmp_path: Path) -> None:
     settings, brief, brief_path, out_dir = _ids(single_rendered_campaign)
-    approve_clips(settings, brief, brief_path, None)
+    approve_clips(settings, brief, brief_path, None, accept_quality_review=True)
     ready = ready_settings(tmp_path)
     token = ready.ig_access_token
     error_payload = {"error": {"message": "bad request", "error_user_msg": f"Invalid token {token}"}}
@@ -340,7 +340,7 @@ def test_publish_failure_records_scrubbed_error_and_allows_retry(single_rendered
 
 def test_sync_state_preserves_approval_when_valid_and_published_is_sticky(single_rendered_campaign) -> None:
     settings, brief, brief_path, out_dir = _ids(single_rendered_campaign)
-    approve_clips(settings, brief, brief_path, None)
+    approve_clips(settings, brief, brief_path, None, accept_quality_review=True)
     report = json.loads((out_dir / "validation_report.json").read_text(encoding="utf-8"))
 
     synced = sync_state_with_report(out_dir, load_state(out_dir), report, brief_path)
@@ -379,7 +379,7 @@ def test_reject_blocks_approval_and_export_until_restored(single_rendered_campai
     assert entry["approval"] is None
 
     with pytest.raises(WorkflowError, match="rejected"):
-        approve_clips(settings, brief, brief_path, ["clip-01"])
+        approve_clips(settings, brief, brief_path, ["clip-01"], accept_quality_review=True)
     with pytest.raises(WorkflowError, match="No approved clips"):
         export_clips(settings, brief, out_dir, load_state(out_dir))
 
@@ -393,12 +393,12 @@ def test_reject_blocks_approval_and_export_until_restored(single_rendered_campai
     assert entry["status"] == STATUS_VALIDATED and entry["rejection"] is None
 
     # Restoration must not silently restore an obsolete approval.
-    assert approve_clips(settings, brief, brief_path, ["clip-01"])["approved"] == ["clip-01"]
+    assert approve_clips(settings, brief, brief_path, ["clip-01"], accept_quality_review=True)["approved"] == ["clip-01"]
 
 
 def test_rejecting_an_exported_clip_invalidates_the_export_package(single_rendered_campaign) -> None:
     settings, brief, brief_path, out_dir = _ids(single_rendered_campaign)
-    approve_clips(settings, brief, brief_path, None)
+    approve_clips(settings, brief, brief_path, None, accept_quality_review=True)
     exported = export_clips(settings, brief, out_dir, load_state(out_dir))
     assert Path(exported["zip_path"]).is_file()
 
@@ -413,7 +413,7 @@ def test_rejecting_an_exported_clip_invalidates_the_export_package(single_render
 
 def test_caption_edit_rerenders_revalidates_and_clears_approval(single_rendered_campaign) -> None:
     settings, brief, brief_path, out_dir = _ids(single_rendered_campaign)
-    approve_clips(settings, brief, brief_path, None)
+    approve_clips(settings, brief, brief_path, None, accept_quality_review=True)
     before = json.loads((out_dir / "clips" / "clip-01" / "clip.json").read_text(encoding="utf-8"))
 
     result = edit_clip_caption(
@@ -447,3 +447,106 @@ def test_exact_caption_edit_keeps_text_and_reports_missing_elements(single_rende
     assert "caption.required_hashtags" in failure_ids
     assert result["valid"] is False
     assert result["status"] == STATUS_DRAFT
+
+
+# ---------------------------------------------------------------------------
+# quality-review acknowledgement safeguard
+# ---------------------------------------------------------------------------
+
+
+def _set_quality(
+    out_dir: Path,
+    *,
+    decision: str,
+    warnings: list[str],
+    status: str,
+    hard: list[str] | None = None,
+) -> None:
+    path = out_dir / "validation_report.json"
+    report = json.loads(path.read_text(encoding="utf-8"))
+    clip = next(item for item in report["clips"] if item["clip_id"] == "clip-01")
+    check = next(item for item in clip["checks"] if item["id"] == "quality.assessment")
+    check["status"] = status
+    check["details"].update(
+        {
+            "decision": decision,
+            "warnings": warnings,
+            "hard_failures": hard or [],
+            "release_ready": decision == "READY_FOR_HUMAN_REVIEW",
+        }
+    )
+    path.write_text(json.dumps(report, indent=2), encoding="utf-8")
+
+
+def test_ready_clip_approves_without_acknowledgement(single_rendered_campaign) -> None:
+    settings, brief, brief_path, out_dir = _ids(single_rendered_campaign)
+    _set_quality(out_dir, decision="READY_FOR_HUMAN_REVIEW", warnings=[], status="pass")
+    result = approve_clips(settings, brief, brief_path, ["clip-01"])
+    assert result["approved"] == ["clip-01"]
+
+
+def test_revise_clip_requires_explicit_acknowledgement(single_rendered_campaign) -> None:
+    settings, brief, brief_path, out_dir = _ids(single_rendered_campaign)
+    _set_quality(out_dir, decision="REVISE", warnings=["hook", "audio"], status="warn")
+    with pytest.raises(WorkflowError) as excinfo:
+        approve_clips(settings, brief, brief_path, ["clip-01"])
+    message = str(excinfo.value)
+    assert "REVISE" in message
+    assert "hook" in message and "audio" in message
+    assert "--accept-quality-review" in message
+
+
+def test_revise_clip_approves_with_acknowledgement_and_records_it(single_rendered_campaign) -> None:
+    settings, brief, brief_path, out_dir = _ids(single_rendered_campaign)
+    _set_quality(out_dir, decision="REVISE", warnings=["hook", "audio"], status="warn")
+    result = approve_clips(settings, brief, brief_path, ["clip-01"], accept_quality_review=True)
+    assert result["approved"] == ["clip-01"]
+    entry = load_state(out_dir)["clips"]["clip-01"]
+    acknowledgement = entry["approval"]["quality_acknowledgement"]
+    assert acknowledgement["decision"] == "REVISE"
+    assert acknowledgement["warnings"] == ["hook", "audio"]
+    assert acknowledgement["accepted_by"] == "cli-user"
+
+
+def test_reject_quality_decision_cannot_be_overridden(single_rendered_campaign) -> None:
+    settings, brief, brief_path, out_dir = _ids(single_rendered_campaign)
+    _set_quality(out_dir, decision="REJECT", warnings=[], status="fail", hard=["placeholders"])
+    with pytest.raises(WorkflowError, match="REJECT"):
+        approve_clips(settings, brief, brief_path, ["clip-01"], accept_quality_review=True)
+
+
+def test_hard_validation_failure_remains_blocking(single_rendered_campaign) -> None:
+    settings, brief, brief_path, out_dir = _ids(single_rendered_campaign)
+    state = load_state(out_dir)
+    state["clips"]["clip-01"]["validation"]["valid"] = False
+    from clipagent.workflow import save_state
+
+    save_state(out_dir, state)
+    with pytest.raises(WorkflowError):
+        approve_clips(settings, brief, brief_path, ["clip-01"], accept_quality_review=True)
+
+
+def test_direct_export_cannot_bypass_acknowledgement(single_rendered_campaign) -> None:
+    settings, brief, brief_path, out_dir = _ids(single_rendered_campaign)
+    _set_quality(out_dir, decision="REVISE", warnings=["hook"], status="warn")
+    state = load_state(out_dir)
+    state["clips"]["clip-01"]["status"] = STATUS_APPROVED
+    state["clips"]["clip-01"]["approval"] = {"by": "legacy", "at": "2026-01-01T00:00:00Z"}
+    from clipagent.workflow import save_state
+
+    save_state(out_dir, state)
+    with pytest.raises(WorkflowError, match="REVISE"):
+        export_clips(settings, brief, out_dir, state, clip_ids=["clip-01"])
+
+
+def test_export_requires_recorded_quality_assessment(single_rendered_campaign) -> None:
+    settings, brief, brief_path, out_dir = _ids(single_rendered_campaign)
+    approve_clips(settings, brief, brief_path, None, accept_quality_review=True)
+    report_path = out_dir / "validation_report.json"
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    clip = next(item for item in report["clips"] if item["clip_id"] == "clip-01")
+    clip["checks"] = [check for check in clip["checks"] if check["id"] != "quality.assessment"]
+    report_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
+    state = load_state(out_dir)
+    with pytest.raises(WorkflowError, match="no valid quality assessment"):
+        export_clips(settings, brief, out_dir, state)

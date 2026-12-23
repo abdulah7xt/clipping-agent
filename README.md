@@ -46,8 +46,9 @@ Nothing is ever published automatically. With publishing disabled (the default)
   are redacted (`***`) from errors and logs.
 - **Duplicate guard.** `publish_log.json` and the per-clip `published` status
   prevent a clip from being posted twice.
-- **No platform-restriction bypasses.** Caption hashtags are capped at 30,
-  captions at 2200 characters, and the required elements are enforced.
+- **No platform-restriction bypasses.** Project caps are enforced (30 hashtags,
+  2200 caption characters); platform limits change over time, so recheck them
+  before posting.
 - **Honest verification scope.** Logo/subtitle validation is based on the
   renderer's own record of what it applied plus probing the output file. It is
   not a pixel-level OCR check — always eyeball a clip before approving.
@@ -123,6 +124,28 @@ Copy-Item .env.example .env
 commented `brief.yaml` that it validates before saving. Everything it produces
 is a normal campaign you can edit by hand.
 
+### Universal campaign intake (URL, Google Doc, PDF or campaign platform)
+
+```powershell
+# Read a campaign page / Google Doc / PDF / BloxClips campaign link into a brief
+.\.venv\Scripts\python.exe -m clipagent intake "https://footage.bloxclips.com/my-campaign" --campaign my-campaign
+
+# Also collect the official assets it lists (authorization is your statement)
+.\.venv\Scripts\python.exe -m clipagent intake "https://footage.bloxclips.com/my-campaign" --campaign my-campaign --download-assets --rights-holder "Your Name"
+
+# Any web page, Google Docs link or local file works too
+.\.venv\Scripts\python.exe -m clipagent intake "https://docs.google.com/document/d/<doc-id>/edit"
+.\.venv\Scripts\python.exe -m clipagent intake C:\briefs\campaign.pdf --campaign my-campaign
+```
+
+Intake saves the fetched text as `source.md` (or `source_manifest.json` for
+campaign platforms), turns recognised campaign directives into brief fields,
+and refuses to overwrite an existing `brief.yaml` without `--force`. Asset
+downloads go to `footage/`, `music/` and `assets/`, skip files already present
+with the right size, resume partial files, verify every size, and ask before
+downloading more than 2 GB (`--yes` or `--max-assets-gb`). Pages behind a login
+are reported, never bypassed.
+
 ### FFmpeg on Windows without a system install
 
 `doctor` looks for `FFMPEG_BIN` / `FFPROBE_BIN`, then `ffmpeg` on `PATH`, then a
@@ -144,6 +167,7 @@ All commands are `python -m clipagent <command>`.
 | --- | --- |
 | `doctor` | Print resolved config (secrets hidden), FFmpeg versions, caption backends, subtitle limitations and publishing readiness with a checklist of missing prerequisites. |
 | `new <folder> [flags]` | Beginner intake: copy footage/logo into a new campaign folder and write a validated `brief.yaml`. Prompts interactively when `--title` is omitted. |
+| `intake <url-or-file> [--campaign NAME] [--download-assets]` | Universal intake: read campaign instructions from a web page, Google Doc, PDF, plain brief or BloxClips campaign link, write `brief.yaml` (keeping the source text in `source.md`), and optionally collect the official assets it lists. |
 | `brief show <brief> [--json]` | Parse and validate a brief; show mandatory phrases, hashtags, mentions, logo, footage authorization/usage rules, audience, resolution. |
 | `make-demo-footage <brief> [--seconds 36] [--force]` | Generate synthetic testsrc footage into the brief's footage folder and a demo logo. |
 | `ingest <brief>` | Authorize and register footage; writes `ingest_manifest.json`; rejects unauthorized/outside files or files violating usage rules. |
@@ -156,6 +180,8 @@ All commands are `python -m clipagent <command>`.
 | `restore <brief> (--clip ID ... \| --all)` | Undo rejection; the clip returns to `validated`/`draft` and must be re-approved. |
 | `approve <brief> (--clip ID ... \| --all) [--by NAME]` | Explicitly approve validated clips. Refuses invalid or rejected clips and prints the failing checks with fixes. |
 | `export <brief> [--clip ID ...]` | Build `out/<campaign>/export/` and `out/<campaign>/<campaign>-export.zip` from approved clips. |
+| `platform-export <brief> [--clip ID ...]` | Build platform-labelled draft packages (TikTok, Instagram Reels, YouTube Shorts internal preview) under `out/<campaign>/platform-drafts/` from approved clips. Enforces the validation/quality gate, writes SHA-256 manifests and never uploads or publishes. |
+| `evaluate <brief> [--top N]` | Build a balanced human rating sheet (`out/<campaign>/evaluation/rating-sheet.{json,md}`) from existing selection and quality artifacts. Ratings stay blank; nothing is approved or published. |
 | `publish <brief> [--clip ID ...] [--dry-run]` | Publish approved clips via the Instagram Graph API when fully configured; otherwise (or with `--dry-run`) export instead. |
 | `ig-selftest` | Verify `IG_ACCESS_TOKEN` belongs to `IG_EXPECTED_USERNAME` and `IG_USER_ID` via `GET /me`. Never posts. |
 
@@ -173,6 +199,8 @@ title: "Demo Launch"
 description: "..."
 
 mandatory_phrases: ["Built for creators"]   # must appear verbatim in every caption
+banned_phrases: ["robux", "play now"]       # captions containing these are rejected
+onscreen_phrases: ["ForgeGUI MCP"]          # must appear in the burned-in subtitle text
 hashtags: ["#DemoLaunch", "#ClipAgent"]     # appended deterministically (max 30 total)
 mentions: ["@demo_brand"]                   # appended deterministically
 
@@ -209,8 +237,15 @@ audience:
 
 aspect_ratio: "9:16"                # 9:16 (1080x1920) | 1:1 (1080x1080) | 4:5 (1080x1350) | 16:9 (1920x1080)
 duration: {min: 5, max: 12}         # seconds per clip
-selection: {clip_count: 2, scene_threshold: 0.3, min_gap_seconds: 0}
+selection: {clip_count: 2, scene_threshold: 0.3, min_gap_seconds: 0, variations: 1}
 subtitles_enabled: true
+transcribe_audio: false            # optional local STT (needs an installed engine + cached model)
+audio:
+  music: music/track.mp3           # optional separate music track, mixed under footage audio
+  music_volume: 0.25               # 0..2
+  normalize: false                 # loudness-normalize the final mix
+  loop_music: true
+  fade_out: 1.0
 export:
   fps: 30
   crf: 26
@@ -324,6 +359,71 @@ draft -> validated -> approved -> exported -> published
 
 ---
 
+## Quality assessment gate
+
+`validate` also runs an evidence-based per-clip assessment, written to
+`quality-assessment.json` and `quality-assessment.md`, covering media
+integrity, audio peak/loudness/silence, subtitle safe area/coverage/timing/
+density, branding and campaign compliance, unresolved placeholders, hook
+quality, hook/content alignment, campaign relevance, pacing and text quality.
+Unknown metrics are `NOT_ASSESSED`, never silently passed. Visual-semantic
+quality and speech alignment stay `NOT_ASSESSED` here because no approved local
+vision model or real transcript exists; no frame or text is sent to a remote
+model.
+
+Decisions:
+
+- `READY_FOR_HUMAN_REVIEW` - no hard failure and no warning; `release_ready`
+  is true.
+- `REVISE` - warnings or missing subjective evidence; `release_ready` is false.
+  The clip stays reviewable but is not release-ready.
+- `REJECT` - a hard failure; the `quality.assessment` check fails and the clip
+  is invalid.
+
+`release_ready` is not permission to publish: explicit approval, account
+authorization and the owner's per-post decision are still required.
+
+## Local automation manager
+
+`bridge/manager.py` is the local, **foreground** autopilot supervisor. After one
+start it selects the next eligible task from the fixed registry in
+`bridge/worker.py`, dispatches one task at a time through `opencode run`,
+verifies the result independently, checkpoints it in
+`bridge/manager_state/journal.json`, and continues. It is bounded by iteration,
+time, attempt and consecutive-failure limits, is protected by a lock, and stops
+at a `STOP` file.
+
+```powershell
+.\.venv\Scripts\python.exe bridge\manager.py run                 # dry run
+.\.venv\Scripts\python.exe bridge\manager.py run --execute --max-iterations 12 --time-budget-minutes 480
+.\.venv\Scripts\python.exe bridge\manager.py status
+.\.venv\Scripts\python.exe bridge\manager.py requeue --task <ID> --reason "..."
+New-Item -ItemType File bridge\manager_state\STOP
+```
+
+Journal states include `pending`, `running`, `interrupted`, `failed`,
+`blocked`, `needs_review`, `done` and `adopted`. `attempts` counts the current
+cycle; after a manual requeue the counter resets but `attempts_before_requeue`
+and the full history keep earlier failures auditable. `adopted` means an
+existing artifact passed independent verification - not that a worker ran.
+
+This is not a hosted service: it stops when the process ends or the PC sleeps or
+shuts down. A GitHub-hosted coordinator is drafted only and not deployed.
+
+## Current capability status (2026-12-22)
+
+| Area | Status |
+| --- | --- |
+| Local clipping pipeline, quality gate, manager supervisor | Implemented and tested |
+| Hosted coordinator / cloud execution | Draft only, not deployed; owner approval required |
+| Hybrid model routing | Plan only (`docs/hybrid-routing-plan.md`); no automatic sensitivity routing is active |
+| Performance/engagement metrics | Unavailable - no account or analytics connection |
+| Speech-to-text | Not installed or downloaded; subtitles remain caption/sidecar-derived |
+| Instagram handle verification | Unverified - the public page is behind a login/checkpoint wall |
+| Publishing, accounts, OAuth | Not connected; publishing stays opt-in and owner-gated |
+
+---
+
 ## Validation checks
 
 For every clip (each failure includes an actionable `fix` in the JSON/Markdown
@@ -337,7 +437,8 @@ reports):
   `media.black_frames` (mostly black => fail, noticeable black => warn),
   `media.frozen` (long freezes => fail/warn), `media.sharpness` (soft => warn,
   very blurred => fail), `media.audio_level` (effectively silent audio =>
-  warn), `media.quality` (analysis itself failed => warn, never silently
+  warn), `media.audio_peak` (peak at/above -0.1 dBFS => fail, above -1.0 dBFS
+  => warn), `media.quality` (analysis itself failed => warn, never silently
   treated as a pass).
 - **Provenance:** `provenance.authorization` (brief authorization confirmed),
   `provenance.source_file` (inside `allowed_dirs` and SHA-256 matches ingest
@@ -346,11 +447,18 @@ reports):
   `not_checked` rules are reported as warnings with the reason).
 - **Branding/subtitles:** `branding.logo`, `subtitles.burned` (based on render
   metadata recorded in `clip.json`), `subtitles.provenance` (always states
-  that cues are sidecar/caption-derived and that no speech-to-text exists).
+  that cues are sidecar/caption-derived and that no speech-to-text exists),
+  `subtitles.required_text` (every `onscreen_phrases` entry appears in the
+  burned-in subtitle text - presence only, legibility is not OCR-verified),
+  `subtitles.coverage` (cue coverage below 50% => fail, below 80% => warn),
+  `subtitles.branding_duration` (a required phrase never fully visible => fail,
+  under 2 s => warn).
 - **Caption:** `caption.present`, `caption.length`, `caption.hashtag_count`
-  (max 30), `caption.mandatory_phrases`, `caption.required_hashtags`,
-  `caption.required_mentions`, `caption.footage_attribution` (when the brief
-  requires a credit).
+  (project cap 30), `caption.mandatory_phrases`, `caption.banned_phrases`,
+  `caption.required_hashtags`, `caption.required_mentions`,
+  `caption.footage_attribution` (when the brief requires a credit).
+- **Quality assessment:** `quality.assessment` (see the quality gate section;
+  `REJECT` fails the clip, `REVISE` warns, `READY_FOR_HUMAN_REVIEW` passes).
 - **Campaign-level:** `campaign.clips` (all expected clips present and valid),
   `campaign.ingest_manifest`, `campaign.required_assets` (logo/footage files
   referenced by the brief exist), `campaign.footage_usage` (campaign-level
@@ -482,16 +590,20 @@ cd C:\Users\HP\clipping-agent
 .\.venv\Scripts\python.exe -m pytest
 ```
 
-The suite (140 tests) covers config, logging/redaction, brief parsing (including
-usage rules), media probing/synthetic generation, FFmpeg quality analysis,
-footage authorization and usage-rule rejection, scene selection with quality
-weighting, subtitles and provenance, rendering, caption backends/fallbacks/
-requirement enforcement/multi-candidate scoring/manual captions, validation
-rules and reports, Instagram API behavior with a fake HTTP session (token
-handling, polling, errors, scrubbing), workflow gating/state/export/duplicate
-guard/rejection/restoration/caption editing, review-page generation, campaign
-onboarding (`new`), and CLI end-to-end runs. Tests generate synthetic footage
-locally and use temporary output directories; they never call real APIs.
+The suite covers config, logging/redaction, brief parsing (including
+usage rules, banned phrases and on-screen text), media probing/synthetic
+generation, FFmpeg quality analysis, footage authorization and usage-rule
+rejection, scene selection with quality weighting, subtitles and provenance,
+rendering (including separate music mixing, normalization and fades), caption
+backends/fallbacks/requirement enforcement/multi-candidate scoring/manual
+captions, AI requirement extraction with grounding safeguards, validation rules
+and reports, Instagram API behavior with a fake HTTP session (token handling,
+polling, errors, scrubbing), workflow gating/state/export/duplicate guard/
+rejection/restoration/caption editing, review-page generation, campaign
+onboarding (`new`), universal intake (web, Google Docs, PDF, campaign platform,
+resumable asset downloads), clip variations, optional transcription plumbing
+and CLI end-to-end runs. Tests generate synthetic footage locally and use
+temporary output directories; they never call real APIs.
 
 ---
 
@@ -500,12 +612,13 @@ locally and use temporary output directories; they never call real APIs.
 - **Verification depth:** logo and subtitle checks rely on the renderer's
   metadata plus ffprobe output of the encoded file, not visual/OCR inspection.
   Review clips (or open `review.html`) before approving.
-- **No speech-to-text:** no speech-recognition model is installed, so the agent
-  cannot transcribe audio. Subtitles come from an optional author-supplied
-  `<footage>.srt` sidecar (shifted to each clip window) or from caption body
-  text spread across the clip duration, and every clip records
-  `verified_against_speech: false` with an explanation. Dialogue is never
-  invented. Installing a local STT engine is intentionally out of scope.
+- **No bundled speech-to-text:** STT is optional (`transcribe_audio: true`) and
+  only works when a local engine (faster-whisper/openai-whisper) *and* a locally
+  cached model exist - nothing is downloaded automatically. Without them,
+  subtitles come from an optional author-supplied `<footage>.srt` sidecar
+  (shifted to each clip window) or from caption body text spread across the
+  clip duration, and every clip records `verified_against_speech: false` with
+  an explanation. Dialogue is never invented.
 - **Usage rules are declarations, not legal advice:** the agent checks the
   values you put in `footage.usage_rules`; it cannot confirm you actually hold
   those rights. Rules needing media metadata are marked `not_checked` when it is
@@ -528,3 +641,16 @@ locally and use temporary output directories; they never call real APIs.
   HTTPS host (not available in this environment).
 - **Windows console encoding:** CLI output is ASCII-only and tolerates legacy
   code pages; report/export files are UTF-8.
+- **Quality decisions are not release permission:** `REVISE` and any
+  `NOT_ASSESSED` subjective dimension mean the clip is not release-ready; only
+  `READY_FOR_HUMAN_REVIEW` sets `release_ready`. None of them authorize
+  publishing.
+- **Foreground automation only:** the local manager runs while its process is
+  alive and the PC is awake. No hosted execution is deployed.
+- **Performance metrics are unavailable:** no account or analytics connection exists, so
+  watch time, retention, engagement and earnings cannot be measured or
+  predicted by this project.
+- **Hybrid model routing is not active:** only a plan exists; model defaults
+  were not changed.
+- **Instagram handle remains unverified:** the public page is behind a
+  login/checkpoint wall, so availability is not guessed.

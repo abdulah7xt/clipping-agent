@@ -92,7 +92,7 @@ def test_end_to_end_cli_workflow(monkeypatch, tmp_path: Path, make_campaign, cap
     assert "clip-01: validated" in status_out
     assert "Validation report: PASS" in status_out
 
-    assert main(["approve", str(brief_path), "--all", "--by", "ci"]) == 0
+    assert main(["approve", str(brief_path), "--all", "--by", "ci", "--accept-quality-review"]) == 0
     out = capsys.readouterr().out
     assert "Approved: clip-01" in out
     assert "Nothing has been published" in out
@@ -165,7 +165,63 @@ def test_cli_new_review_reject_restore_and_caption(monkeypatch, tmp_path: Path, 
     assert "Built for creators" in caption_file and "#TestTag" in caption_file
     assert main(["caption", str(brief_path), "--clip", "clip-01"]) == 2  # --text or --file required
 
-    assert main(["approve", str(brief_path), "--clip", "clip-01", "--by", "qa"]) == 0
+    assert main(["approve", str(brief_path), "--clip", "clip-01", "--by", "qa", "--accept-quality-review"]) == 0
     assert "Approved: clip-01" in capsys.readouterr().out
     assert main(["export", str(brief_path)]) == 0
     assert "Exported 1 clip(s): clip-01" in capsys.readouterr().out
+
+def test_cli_intake_from_local_campaign_file(monkeypatch, tmp_path: Path, capsys) -> None:
+    _isolate(monkeypatch, tmp_path)
+    source = tmp_path / "campaign.md"
+    source.write_text(
+        "Title: Intake Campaign\nMust include: ForgeGUI MCP\nBanned phrases: robux\nClips: 2\n",
+        encoding="utf-8",
+    )
+    assert main(["intake", str(source), "--campaign", "intake-camp", "--rights-holder", "Studio Nine", "--no-llm"]) == 0
+    out = capsys.readouterr().out
+    assert "Brief written" in out
+    assert "ForgeGUI MCP" in out and "robux" in out
+    assert "Footage authorization: confirmed - Studio Nine" in out
+    brief_path = tmp_path / "campaigns" / "intake-camp" / "brief.yaml"
+    assert brief_path.is_file()
+
+    assert main(["intake", str(source), "--campaign", "intake-camp2", "--json", "--no-llm"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["brief"]["campaign_id"] == "intake-camp2"
+    assert payload["brief"]["mandatory_phrases"] == ["ForgeGUI MCP"]
+    assert payload["source"]["kind"] == "text"
+
+    # Existing briefs are protected unless --force is passed.
+    assert main(["intake", str(source), "--campaign", "intake-camp"]) == 1
+    assert "already exists" in capsys.readouterr().err
+
+def test_cli_intake_process_runs_the_pipeline(monkeypatch, tmp_path: Path, capsys) -> None:
+    _isolate(monkeypatch, tmp_path)
+    source = tmp_path / "campaign.txt"
+    source.write_text("Title: Processed Campaign\nMust include: ForgeGUI MCP\nClips: 1\n", encoding="utf-8")
+    calls = {}
+
+    def fake_run(settings, brief, brief_path, **kwargs):
+        calls["campaign_id"] = brief.campaign_id
+        calls["kwargs"] = kwargs
+        return {
+            "campaign_id": brief.campaign_id,
+            "out_dir": str(tmp_path / "out" / brief.campaign_id),
+            "requested_clips": 1,
+            "variations": 1,
+            "rendered_clips": 1,
+            "clips": [],
+            "selection_notes": [],
+            "warnings": [],
+            "report": {"valid": True, "summary": {"passed": 1, "failed": 0, "warnings": 0}, "global_checks": [], "clips": []},
+            "report_md": "report.md",
+            "report_json": "report.json",
+        }
+
+    monkeypatch.setattr("clipagent.cli.run_campaign", fake_run)
+    assert main(["intake", str(source), "--campaign", "proc-camp", "--process", "--no-llm"]) == 0
+    assert calls["campaign_id"] == "proc-camp"
+    assert calls["kwargs"]["use_llm"] is False
+    out = capsys.readouterr().out
+    assert "Campaign proc-camp: rendered 1 clip(s)" in out
+    assert "Validation: PASS" in out

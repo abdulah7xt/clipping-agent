@@ -15,10 +15,11 @@ _TAG_STRIP = re.compile(r"(?<!\w)[#@][A-Za-z0-9_]+")
 SUBTITLE_SOURCE_NONE = "none"
 SUBTITLE_SOURCE_SIDECAR = "sidecar_srt"
 SUBTITLE_SOURCE_CAPTION = "caption_text"
-SPEECH_TRANSCRIPTION_AVAILABLE = False
+SUBTITLE_SOURCE_STT = "speech_transcription"
+SPEECH_TRANSCRIPTION_AVAILABLE = False  # only true when a local STT engine actually ran
 
 _NO_STT_NOTE = (
-    "No speech-to-text engine is available in this environment, so subtitles are never "
+    "No speech-to-text engine was used for these cues, so they are never "
     "presented as verified spoken dialogue."
 )
 
@@ -31,6 +32,18 @@ def subtitle_provenance(source: str, cue_count: int = 0, *, sidecar: str = "") -
     instead of implying the words were transcribed from speech.
     """
     normalized = str(source or "none")
+    if normalized in {"stt", SUBTITLE_SOURCE_STT} and cue_count > 0:
+        return {
+            "source": SUBTITLE_SOURCE_STT,
+            "label": "local speech transcription",
+            "verified_against_speech": True,
+            "transcript": True,
+            "cue_count": cue_count,
+            "note": (
+                "Subtitles were transcribed from the clip audio by a local speech-to-text "
+                "engine; review them for recognition errors before approving."
+            ),
+        }
     if normalized in {"sidecar", SUBTITLE_SOURCE_SIDECAR} and cue_count > 0:
         where = f"author-supplied SRT sidecar ({sidecar})" if sidecar else "an author-supplied SRT sidecar"
         note = (
@@ -219,13 +232,14 @@ def write_ass(
     width: int,
     height: int,
     font_name: str = "Arial",
+    margin_v_fraction: float = 0.12,
 ) -> Path:
     """Write an Advanced SubStation Alpha file sized for the target resolution."""
     path = Path(output_path)
     path.parent.mkdir(parents=True, exist_ok=True)
     font_size = max(16, int(round(height * 0.042)))
     outline = max(1, int(round(height * 0.0026)))
-    margin_v = max(16, int(round(height * 0.12)))
+    margin_v = max(16, int(round(height * max(0.0, min(0.45, margin_v_fraction)))))
     margin_lr = max(10, int(round(width * 0.06)))
     lines = [
         "[Script Info]",

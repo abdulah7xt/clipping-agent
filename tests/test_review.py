@@ -10,7 +10,7 @@ def _ids(part):
 
 def test_review_page_contains_video_caption_status_and_actions(single_rendered_campaign) -> None:
     settings, brief, brief_path, out_dir = _ids(single_rendered_campaign)
-    approve_clips(settings, brief, brief_path, None)
+    approve_clips(settings, brief, brief_path, None, accept_quality_review=True)
     reject_clips(
         settings, brief, brief_path, ["clip-01"], reason="Hook is weak <script>alert(1)</script>", rejected_by="rev"
     )

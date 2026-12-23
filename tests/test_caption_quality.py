@@ -128,3 +128,31 @@ def test_template_and_manual_captions_include_quality_records(settings) -> None:
 
     with pytest.raises(ValueError):
         manual_caption(brief, "   ")
+
+def test_banned_phrase_candidates_are_rejected(settings) -> None:
+    brief = make_brief(banned_phrases=["robux", "play now"])
+    transport = FakeTransport(
+        "1. Free robux for everyone, play now!\n"
+        "2. A developer-focused look at the showcase tools.\n"
+    )
+    result = generate_caption(brief, settings, clip_index=1, use_llm=True, transport=transport)
+    assert result.source == "gateway"
+    assert "robux" not in result.text.casefold() and "play now" not in result.text.casefold()
+    assert "developer-focused look at the showcase tools" in result.body
+    assert any("banned phrase: robux" in item["issues"] for item in result.quality["candidate_scores"])
+    assert any("added missing mandatory phrase: Built for creators" in w for w in result.warnings)
+
+    assessment = assess_caption_quality(brief, "Free robux now! Built for creators")
+    assert any(issue.startswith("banned phrase: robux") for issue in assessment["issues"])
+    severe, _mild = caption_quality_flags(assessment)
+    assert "banned phrase: robux" in severe
+
+
+def test_all_banned_candidates_fall_back_to_template(settings) -> None:
+    brief = make_brief(banned_phrases=["robux"])
+    transport = FakeTransport("1. Free robux!\n2. More robux here.\n")
+    result = generate_caption(brief, settings, clip_index=1, use_llm=True, transport=transport)
+    assert result.source == "template"
+    assert "robux" not in result.text.casefold()
+    assert result.quality.get("fallback") is True
+    assert "banned phrase" in result.quality.get("fallback_reason", "")

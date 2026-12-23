@@ -1,0 +1,41 @@
+# Project completion checklist
+
+Canonical tracker for the local clipping product. Status is evidence-based, not
+"a module exists". Last updated: 2026-12-22.
+
+Legend: COMPLETE / PARTIAL / MISSING / BLOCKED (owner or external) / NOT_ASSESSED.
+
+| Area | Status | Source | Verification evidence | Remaining limitation | Owner action |
+| --- | --- | --- | --- | --- | --- |
+| Brief parsing and intake | COMPLETE | `brief.py`, `intake.py` | unit tests + full suite | login-walled pages unreadable | none |
+| Authorized footage and provenance | COMPLETE | `footage.py`, `media.py`, `usage.py` | ingest/usage tests | rights are declared, not verified legally | none |
+| Media probe and technical quality | COMPLETE | `media.py`, `quality.py` | black/freeze/blur/audio tests | no perceptual content judgment | none |
+| Scene detection, selection, interest ranking, redundancy | COMPLETE | `select.py` | `test_select`, `test_interest_ranking` (12), before/after comparison | no human labels; frame statistics only | none |
+| Clip extraction and rendering | COMPLETE | `render.py`, `pipeline.py` | render tests, acceptance run | - | none |
+| Reframing | PARTIAL | `render.py`, `motion.py` | `test_render`, `test_motion` (5), safe-area draft | crop / blur_pad / motion-guided static crop; no subject tracking |
+| Captions and subtitles | PARTIAL | `captions.py`, `subtitles.py`, `transcribe.py`, `alignment.py` | caption/subtitle tests, cue validation + reading-speed tests, real tiny-model run | no speech-containing authorized footage to validate transcript quality | none |
+| Audio processing | COMPLETE | `render.py`, `brief.py`, `pipeline.py` | music/normalization tests; measured -22.08 -> -16.16 LUFS, true peak -1.45 dBFS | loudnorm can raise noise on very quiet sources; explicit `normalize: false` still preserves original audio | none |
+| Technical + editorial quality gate | COMPLETE | `validate.py`, `quality_assessment.py` | quality tests, real sample REVISE | editorial judgments are heuristics, not ground truth | none |
+| Safe automatic correction | PARTIAL | `manager.py`, workflow | retry/block tests | no automatic media re-render repair |
+| Human review, approve, reject, restore | COMPLETE | `workflow.py`, `review.py`, `cli.py` | workflow/review tests | - | none |
+| REVISE acknowledgement and REJECT gates | COMPLETE | `workflow.py`, `validate.py` | 6 focused safeguard tests | - | none |
+| Platform-ready draft export | COMPLETE | `platforms.py`, `platform_export.py`, `cli.py` | 7 CLI tests + manifest checks | platform rules are local approximations | none |
+| Human evaluation artifact | COMPLETE | `evaluation.py`, `cli.py` | `tests/test_evaluation.py` (4) | ratings require a human |
+| Publishing | BLOCKED | `instagram.py`, `connectors/`, `publishing.py` | mock contract tests | real accounts/OAuth/app review needed | YES |
+| Analytics and performance feedback | MISSING | `analytics.py` (schemas only) | schema tests | no authorized data source | YES |
+| Local orchestration (manager/supervisor) | COMPLETE | `bridge/manager.py`, `supervisor.py` | manager/supervisor tests | hosted execution not deployed | YES for hosting |
+| Task journal, retries, recovery | COMPLETE | `bridge/manager.py` | transition/recovery/STOP tests | - | none |
+| CLI integration | COMPLETE | `cli.py` | CLI tests | - | none |
+| Real-campaign platform-export smoke | BLOCKED | `spring-launch` legacy campaign | manifest verified earlier | the only approved clip predates the quality gate, so current gates refuse it | none |
+| Documentation and runbooks | PARTIAL | `README.md`, `docs/` | documentation drift tests | README is long; remote `master` is behind the local worktree | YES for push |
+| Visual-semantic understanding | NOT_ASSESSED | - | - | no approved local vision model |
+| Speech alignment | NOT_ASSESSED | `alignment.py` | cue validation tests | no real transcript |
+
+## Next actions (dependency order)
+
+1. Obtain a short speech-containing clip the owner owns, validate tiny-model word timestamps, then wire transcript-grounded selection.
+2. Decide the vertical-reframe strategy per content type (crop vs blur-pad vs future subject tracking).
+3. Owner authorizes a real provider/OAuth path before any publishing work.
+4. Owner approves a source-synchronization plan for the remote repository.
+
+Nothing on this checklist counts as live social integration; real providers are `NOT_CONNECTED`.

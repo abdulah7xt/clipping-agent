@@ -159,6 +159,26 @@ class SelectionSpec(_Base):
     clip_count: int = Field(default=3, ge=1, le=20)
     scene_threshold: float = Field(default=0.3, ge=0.05, le=0.95)
     min_gap_seconds: float = Field(default=0.0, ge=0.0)
+    variations: int = Field(default=1, ge=1, le=5)
+
+
+class AudioSpec(_Base):
+    """Optional separate music track mixed under the footage's own audio."""
+
+    music: str | None = None
+    music_volume: float = Field(default=0.25, ge=0.0, le=2.0)
+    # None = auto: normalize audio-bearing clips. Explicit true/false always wins.
+    normalize: bool | None = None
+    loop_music: bool = True
+    fade_out: float = Field(default=1.0, ge=0.0, le=10.0)
+
+    @field_validator("music")
+    @classmethod
+    def _clean_music(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        return cleaned or None
 
 
 class ExportSpec(_Base):
@@ -168,6 +188,9 @@ class ExportSpec(_Base):
     crf: int = Field(default=23, ge=0, le=51)
     preset: str = Field(default="veryfast")
     audio_bitrate: str = Field(default="128k")
+    # "crop" keeps the previous behavior; "blur_pad" fits the whole frame and
+    # fills the sides with a blurred, zoomed copy instead of cutting it off.
+    reframe: Literal["crop", "blur_pad", "motion"] = "crop"
 
     @field_validator("preset")
     @classmethod
@@ -188,6 +211,8 @@ class CampaignBrief(_Base):
     title: str
     description: str = ""
     mandatory_phrases: list[str] = Field(default_factory=list)
+    banned_phrases: list[str] = Field(default_factory=list)
+    onscreen_phrases: list[str] = Field(default_factory=list)
     hashtags: list[str] = Field(default_factory=list)
     mentions: list[str] = Field(default_factory=list)
     logo: LogoSpec = Field(default_factory=LogoSpec)
@@ -197,8 +222,12 @@ class CampaignBrief(_Base):
     duration: DurationSpec = Field(default_factory=DurationSpec)
     selection: SelectionSpec = Field(default_factory=SelectionSpec)
     subtitles_enabled: bool = True
+    transcribe_audio: bool = False
+    # Bottom margin for burned-in subtitles as a fraction of height (platform safe area).
+    subtitle_margin_v: float = Field(0.12, ge=0.05, le=0.35)
     export: ExportSpec = Field(default_factory=ExportSpec)
     caption: CaptionSpec = Field(default_factory=CaptionSpec)
+    audio: AudioSpec = Field(default_factory=AudioSpec)
 
     @field_validator("campaign_id")
     @classmethod
@@ -216,7 +245,7 @@ class CampaignBrief(_Base):
             raise ValueError("title must not be empty")
         return title
 
-    @field_validator("mandatory_phrases")
+    @field_validator("mandatory_phrases", "banned_phrases", "onscreen_phrases")
     @classmethod
     def _clean_phrases(cls, values: list[str]) -> list[str]:
         cleaned: list[str] = []
@@ -224,7 +253,7 @@ class CampaignBrief(_Base):
         for raw in values:
             phrase = raw.strip()
             if not phrase:
-                raise ValueError("mandatory phrases must not be empty")
+                raise ValueError("phrases must not be empty")
             key = phrase.casefold()
             if key not in seen:
                 seen.add(key)
@@ -273,12 +302,21 @@ class CampaignBrief(_Base):
         base_w, base_h = ASPECT_SIZES[self.aspect_ratio]
         return (self.export.width or base_w, self.export.height or base_h)
 
+    def resolve_asset(self, raw: str | Path | None, campaign_dir: str | Path) -> Path | None:
+        """Resolve a brief asset path (logo, music) relative to the campaign folder."""
+        if raw is None or not str(raw).strip():
+            return None
+        path = Path(str(raw))
+        return (path if path.is_absolute() else Path(campaign_dir) / path).resolve()
+
     def public_summary(self) -> dict:
         width, height = self.resolved_dimensions()
         return {
             "campaign_id": self.campaign_id,
             "title": self.title,
             "mandatory_phrases": self.mandatory_phrases,
+            "banned_phrases": self.banned_phrases,
+            "onscreen_phrases": self.onscreen_phrases,
             "hashtags": self.hashtags,
             "mentions": self.mentions,
             "logo_required": self.logo.required,
@@ -289,7 +327,14 @@ class CampaignBrief(_Base):
             "resolution": f"{width}x{height}",
             "duration_seconds": {"min": self.duration.min_seconds, "max": self.duration.max_seconds},
             "clip_count": self.selection.clip_count,
+            "variations": self.selection.variations,
             "subtitles_enabled": self.subtitles_enabled,
+            "transcribe_audio": self.transcribe_audio,
+            "audio": {
+                "music_configured": bool(self.audio.music),
+                "music_volume": self.audio.music_volume,
+                "normalize": self.audio.normalize,
+            },
         }
 
 
@@ -354,9 +399,9 @@ def parse_brief_text(text: str) -> CampaignBrief:
     """Parse a plain-text campaign brief.
 
     Recognised directives (case-insensitive, one per line):
-      Campaign ID / Title / Must include / Aspect ratio / Duration / Clips /
-      Subtitles / Logo / Allowed footage / Rights holder / Audience geography /
-      Demographics / Languages / Tone.
+      Campaign ID / Title / Must include / Banned phrases / On-screen text /
+      Aspect ratio / Duration / Clips / Subtitles / Logo / Allowed footage /
+      Rights holder / Audience geography / Demographics / Languages / Tone.
 
     Hashtags (#tag) and mentions (@handle) are collected from anywhere in the text.
     """
@@ -372,6 +417,8 @@ def parse_brief_text(text: str) -> CampaignBrief:
     usage_rules: dict[str, Any] = {}
 
     phrases: list[str] = []
+    banned: list[str] = []
+    onscreen: list[str] = []
     allowed_dirs: list[str] = []
 
     for raw_line in text.splitlines():
@@ -394,6 +441,10 @@ def parse_brief_text(text: str) -> CampaignBrief:
             data["description"] = value
         elif key in {"must include", "mandatory phrase", "mandatory phrases", "required phrase", "required phrases"}:
             phrases.extend(_extract_phrases(value))
+        elif key in {"banned phrases", "banned words", "never say", "avoid phrases", "must not include"}:
+            banned.extend(_extract_phrases(value))
+        elif key in {"on-screen text", "onscreen text", "on screen text", "must show on screen"}:
+            onscreen.extend(_extract_phrases(value))
         elif key == "aspect ratio" and value:
             data["aspect_ratio"] = value.replace(" ", "")
         elif key == "duration" and value:
@@ -464,6 +515,10 @@ def parse_brief_text(text: str) -> CampaignBrief:
     mentions = list(dict.fromkeys(re.findall(r"(?<![\w@])@[A-Za-z0-9._]{2,}", text)))
 
     data["mandatory_phrases"] = list(dict.fromkeys(phrases))
+    if banned:
+        data["banned_phrases"] = list(dict.fromkeys(banned))
+    if onscreen:
+        data["onscreen_phrases"] = list(dict.fromkeys(onscreen))
     data["hashtags"] = hashtags
     data["mentions"] = mentions
 

@@ -16,6 +16,29 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 EXAMPLE = PROJECT_ROOT / "campaigns" / "example.yaml"
 
 
+def test_audio_normalize_is_tristate() -> None:
+    brief = load_brief(EXAMPLE)
+    assert brief.audio.normalize is None
+    data = brief.model_dump(mode="json")
+    data["audio"]["normalize"] = False
+    assert parse_brief_data(data).audio.normalize is False
+    data["audio"]["normalize"] = True
+    assert parse_brief_data(data).audio.normalize is True
+
+
+def test_export_reframe_defaults_to_crop_and_validates() -> None:
+    brief = load_brief(EXAMPLE)
+    assert brief.export.reframe == "crop"
+    data = brief.model_dump(mode="json")
+    data["export"]["reframe"] = "blur_pad"
+    assert parse_brief_data(data).export.reframe == "blur_pad"
+    data["export"]["reframe"] = "motion"
+    assert parse_brief_data(data).export.reframe == "motion"
+    data["export"]["reframe"] = "zoom"
+    with pytest.raises(BriefError):
+        parse_brief_data(data)
+
+
 def test_load_example_yaml() -> None:
     brief = load_brief(EXAMPLE)
     assert brief.campaign_id == "demo-launch"
@@ -148,3 +171,27 @@ def test_public_summary_has_no_unexpected_fields() -> None:
     assert summary["resolution"] == "1080x1920"
     assert summary["footage_authorized"] is True
     assert "password" not in json.dumps(summary).lower()
+
+def test_banned_and_onscreen_phrases_are_parsed_and_deduped() -> None:
+    brief = parse_brief_data(
+        {
+            "campaign_id": "rules",
+            "title": "Rules",
+            "banned_phrases": ["robux", " Robux ", "play now"],
+            "onscreen_phrases": ["ForgeGUI MCP"],
+        }
+    )
+    assert brief.banned_phrases == ["robux", "play now"]
+    assert brief.onscreen_phrases == ["ForgeGUI MCP"]
+    summary = brief.public_summary()
+    assert summary["banned_phrases"] == ["robux", "play now"]
+    assert summary["onscreen_phrases"] == ["ForgeGUI MCP"]
+
+    with pytest.raises(BriefError):
+        parse_brief_data({"campaign_id": "rules", "title": "Rules", "banned_phrases": ["  "]})
+
+    text = parse_brief_text(
+        "Title: Plain Rules\nMust include: ForgeGUI MCP\nBanned phrases: robux; play now\nOn-screen text: ForgeGUI MCP\n"
+    )
+    assert text.banned_phrases == ["robux", "play now"]
+    assert text.onscreen_phrases == ["ForgeGUI MCP"]

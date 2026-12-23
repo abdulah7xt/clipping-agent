@@ -62,7 +62,10 @@ def test_pipeline_produces_valid_clips(validated_campaign) -> None:
     assert report["valid"] is True
     assert report["clip_count"] == 2 and report["valid_clips"] == 2
     assert report["summary"]["failed"] == 0
-    assert report["summary"]["warnings"] == 0
+    gate_checks = [chk for clip in report["clips"] for chk in clip["checks"] if chk["id"] == "quality.assessment"]
+    assert gate_checks and all(chk["status"] in {"pass", "warn"} for chk in gate_checks)
+    other_checks = [chk for clip in report["clips"] for chk in clip["checks"] if chk["id"] != "quality.assessment"]
+    assert all(chk["status"] == "pass" for chk in other_checks)
     assert report["brief"]["campaign_id"] == "validated-camp"
     assert len(report["clips"]) == 2
     first_ids = [chk["id"] for chk in report["clips"][0]["checks"]]
@@ -74,7 +77,6 @@ def test_pipeline_produces_valid_clips(validated_campaign) -> None:
         "caption.required_mentions",
     ):
         assert expected in first_ids
-    assert all(chk["status"] == "pass" for clip in report["clips"] for chk in clip["checks"])
     state = json.loads((camp.out_dir / "state.json").read_text(encoding="utf-8"))
     assert state["clips"]["clip-01"]["status"] == "validated"
     assert state["clips"]["clip-02"]["status"] == "validated"
@@ -98,13 +100,22 @@ def test_pipeline_selection_windows_are_in_range_and_non_overlapping(validated_c
     assert windows[0][1] <= windows[1][0] + 1e-6
 
 
+def test_subtitle_validation_is_recorded(validated_campaign) -> None:
+    validation = validated_campaign.meta["render"].get("subtitle_validation")
+    assert validation is not None
+    # Caption-derived cues validate as cues, but are never word-aligned.
+    assert validation["cue_validation"] in {"PASS", "PARTIAL"}
+    assert validation["word_level_alignment"] == "NOT_ASSESSED"
+    assert validation["word_timestamps_available"] is False
+
+
 def test_report_files_written_json_and_markdown(validated_campaign) -> None:
     camp = validated_campaign
     md = (camp.out_dir / "validation_report.md").read_text(encoding="utf-8")
     assert "# Validation report — validated-camp" in md
     assert "**Overall result:** **PASS**" in md
     assert "## clip-01 — PASS" in md
-    assert "All checks passed" in md
+    assert "quality.assessment" in md
     assert "Audience:** geographies: US; demographics: 18-34" in md
     assert json.loads((camp.out_dir / "validation_report.json").read_text(encoding="utf-8"))["valid"] is True
 
@@ -298,3 +309,100 @@ def test_missing_clip_json_and_manifest_are_reported(validated_campaign, tmp_pat
     assert "clip.json" in clip["checks"][0]["message"]
     manifest = next(chk for chk in report["global_checks"] if chk["id"] == "campaign.ingest_manifest")
     assert manifest["status"] == "fail" and "missing" in manifest["message"]
+
+def test_banned_phrase_check_flags_player_hooks(validated_campaign) -> None:
+    camp = validated_campaign
+    brief = camp.brief.model_copy(deep=True)
+    brief.banned_phrases = ["robux"]
+    meta = copy.deepcopy(camp.meta)
+    ok = _check(validate_clip(camp.settings, brief, camp.campaign_dir, camp.out_dir, meta), "caption.banned_phrases")
+    assert ok["status"] == "pass"
+
+    meta["caption"]["text"] += " Free robux for players!"
+    result = validate_clip(camp.settings, brief, camp.campaign_dir, camp.out_dir, meta)
+    chk = _check(result, "caption.banned_phrases")
+    assert chk["status"] == "fail"
+    assert "robux" in chk["message"] and "banned" in chk["message"].lower()
+    assert result["valid"] is False
+
+
+def test_onscreen_text_check_requires_burned_subtitles(validated_campaign) -> None:
+    camp = validated_campaign
+    # The pipeline records the actual burned subtitle text.
+    assert camp.meta["render"]["subtitle_text"]
+    brief = camp.brief.model_copy(deep=True)
+    brief.onscreen_phrases = ["ForgeGUI MCP"]
+
+    meta = copy.deepcopy(camp.meta)
+    missing = _check(validate_clip(camp.settings, brief, camp.campaign_dir, camp.out_dir, meta), "subtitles.required_text")
+    assert missing["status"] == "fail"
+    assert "ForgeGUI MCP" in missing["message"]
+
+    meta["render"]["subtitle_text"] = "Clips about ForgeGUI MCP for Roblox developers."
+    present = _check(validate_clip(camp.settings, brief, camp.campaign_dir, camp.out_dir, meta), "subtitles.required_text")
+    assert present["status"] == "pass"
+    assert "not OCR-verified" in present["message"]
+
+    brief.subtitles_enabled = False
+    disabled = _check(validate_clip(camp.settings, brief, camp.campaign_dir, camp.out_dir, meta), "subtitles.required_text")
+    assert disabled["status"] == "fail"
+    assert "subtitles are disabled" in disabled["message"]
+
+def test_music_check_reports_configured_track(validated_campaign) -> None:
+    camp = validated_campaign
+    plain = _check(_validate(camp, copy.deepcopy(camp.meta)), "media.music")
+    assert plain["status"] == "pass" and "No separate music track" in plain["message"]
+
+    brief = camp.brief.model_copy(deep=True)
+    brief.audio.music = "music/track.mp3"
+    meta = copy.deepcopy(camp.meta)
+    meta["render"].update(
+        {"music_configured": True, "music_applied": False, "music_error": "music asset not found: music/track.mp3"}
+    )
+    failed = _check(validate_clip(camp.settings, brief, camp.campaign_dir, camp.out_dir, meta), "media.music")
+    assert failed["status"] == "fail"
+    assert "not applied" in failed["message"] and "music/track.mp3" in failed["message"]
+
+    meta["render"].update({"music_applied": True, "music_volume": 0.25, "audio_normalized": True})
+    passed = _check(validate_clip(camp.settings, brief, camp.campaign_dir, camp.out_dir, meta), "media.music")
+    assert passed["status"] == "pass" and "normalized" in passed["message"]
+
+
+def test_campaign_required_assets_includes_a_missing_music_file(validated_campaign) -> None:
+    camp = validated_campaign
+    brief = camp.brief.model_copy(deep=True)
+    brief.audio.music = "music/missing.mp3"
+    report = validate_campaign(camp.settings, brief, camp.campaign_dir, camp.out_dir)
+    chk = next(c for c in report["global_checks"] if c["id"] == "campaign.required_assets")
+    assert chk["status"] == "fail"
+    assert "music asset music/missing.mp3" in chk["message"]
+
+
+def test_variations_render_distinct_clips_that_inherit_campaign_rules(render_campaign) -> None:
+    def mutate(data: dict) -> None:
+        data["selection"]["clip_count"] = 1
+        data["selection"]["variations"] = 2
+
+    camp = render_campaign(mutate=mutate)
+    result = camp["result"]
+    assert result["variations"] == 2
+    assert result["rendered_clips"] == 2
+    assert len(result["clips"]) == 2
+    metas = []
+    for clip in result["clips"]:
+        assert clip["valid"] is True
+        assert clip["logo"] is True
+        meta = json.loads(
+            (camp["out_dir"] / "clips" / clip["clip_id"] / "clip.json").read_text(encoding="utf-8")
+        )
+        metas.append(meta)
+        # Every variation inherits the campaign's branding and caption rules.
+        assert meta["render"]["logo_applied"] is True
+        assert "Built for creators" in meta["caption"]["text"]
+        assert "#TestTag" in meta["caption"]["text"] and "@test_brand" in meta["caption"]["text"]
+        assert meta["selection"]["variations"] == 2
+        assert meta["selection"]["window_index"] == 1
+    # The variations are genuinely different: different caption, shifted window.
+    assert metas[0]["caption"]["text"] != metas[1]["caption"]["text"]
+    assert metas[0]["source"]["start"] != metas[1]["source"]["start"]
+    assert [m["selection"]["variation"] for m in metas] == [1, 2]

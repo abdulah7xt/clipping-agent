@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import logging
 import re
@@ -11,16 +12,22 @@ from pathlib import Path
 
 from .brief import BriefError, CampaignBrief, load_brief
 from .config import Settings, load_settings
+from .evaluation import build_evaluation, write_evaluation
 from .footage import discover_footage, ingest_manifest, save_manifest
 from .instagram import PublishError, selftest
+from .intake import IntakeError, intake_campaign
 from .logging_setup import setup_logging
-from .media import MediaError, generate_demo_logo, generate_synthetic_footage, run_command
+from .media import MediaError, generate_demo_logo, generate_synthetic_footage, probe, run_command
 from .onboarding import create_campaign
 from .pipeline import PipelineError, run_campaign
+from .platform_export import build_platform_package
 from .render import RenderError
 from .review import review_path, write_review_page
 from .select import SelectionError
+from .util import utc_now
 from .workflow import (
+    STATUS_APPROVED,
+    STATUS_EXPORTED,
     WorkflowError,
     approve_clips,
     campaign_out_dir,
@@ -30,6 +37,7 @@ from .workflow import (
     publish_campaign,
     reject_clips,
     restore_clips,
+    save_state,
     sync_state_with_report,
 )
 from .validate import validate_campaign, write_reports
@@ -116,6 +124,10 @@ def _cmd_brief_show(brief: CampaignBrief, args: argparse.Namespace) -> int:
     print(f"Aspect ratio: {brief.aspect_ratio} ({summary['resolution']})")
     print(f"Duration: {brief.duration.min_seconds:g}-{brief.duration.max_seconds:g}s; clips requested: {brief.selection.clip_count}")
     print("Mandatory phrases: " + ("; ".join(f'"{p}"' for p in brief.mandatory_phrases) or "(none)"))
+    if brief.banned_phrases:
+        print("Banned phrases: " + ", ".join(brief.banned_phrases))
+    if brief.onscreen_phrases:
+        print("Required on-screen text: " + ", ".join(brief.onscreen_phrases))
     print("Hashtags: " + (" ".join(brief.hashtags) or "(none)"))
     print("Mentions: " + (" ".join(brief.mentions) or "(none)"))
     if brief.logo.required:
@@ -199,6 +211,113 @@ def _split_phrases(raw: str) -> list[str]:
 
 def _split_tags(raw: str) -> list[str]:
     return [item.strip() for item in re.split(r"[\s,]+", raw) if item.strip()]
+
+
+def _cmd_intake(settings: Settings, args: argparse.Namespace) -> int:
+    result = intake_campaign(
+        settings,
+        args.source,
+        campaign=args.campaign,
+        title=args.title,
+        rights_holder=args.rights_holder,
+        phrases=args.phrase,
+        banned=args.banned,
+        onscreen=args.onscreen,
+        hashtags=args.hashtag,
+        mentions=args.mention,
+        allowed_channels=args.allowed_channel,
+        prohibited_uses=args.prohibited_use,
+        intended_use=args.intended_use,
+        clips=args.clips,
+        duration_min=args.duration_min,
+        duration_max=args.duration_max,
+        aspect_ratio=args.aspect,
+        download=args.download_assets,
+        yes=args.yes,
+        max_assets_bytes=None if args.max_assets_gb is None else int(args.max_assets_gb * 1e9),
+        force=args.force,
+        use_llm=not args.no_llm,
+    )
+    brief: CampaignBrief = result["brief"]
+    assets = result["assets"]
+    extraction = result.get("extraction") or {}
+    run_result = None
+    if args.process:
+        run_result = run_campaign(settings, brief, result["brief_path"], use_llm=not args.no_llm)
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "campaign_dir": result["campaign_dir"],
+                    "brief_path": result["brief_path"],
+                    "brief": brief.public_summary(),
+                    "source": result["source"],
+                    "extraction": extraction,
+                    "assets": {
+                        "available": assets.get("available", 0),
+                        "total_bytes": assets.get("total_bytes", 0),
+                        "pending_bytes": assets.get("pending_bytes", 0),
+                        "downloaded": assets.get("downloaded", []),
+                        "skipped": assets.get("skipped", []),
+                        "failed": assets.get("failed", []),
+                    },
+                    "run": (
+                        {
+                            "out_dir": run_result["out_dir"],
+                            "rendered_clips": run_result["rendered_clips"],
+                            "valid": bool(run_result["report"].get("valid")),
+                            "summary": run_result["report"].get("summary"),
+                        }
+                        if run_result
+                        else None
+                    ),
+                },
+                indent=2,
+                ensure_ascii=False,
+            )
+        )
+        return 0 if not assets.get("failed") else 1
+
+    source = result["source"]
+    print(f"Campaign source: {source['origin']} ({source['kind']})")
+    print(f"Campaign folder: {result['campaign_dir']}")
+    print(f"Brief written:   {result['brief_path']}")
+    if extraction.get("applied"):
+        print(f"AI extraction ({extraction.get('source')}): {', '.join(extraction['applied'])}")
+    elif extraction.get("warnings") and not args.no_llm:
+        print(f"AI extraction: not applied ({extraction['warnings'][-1]})")
+    for item in extraction.get("dropped", [])[:5]:
+        print(f"  ignored extracted value: {item}")
+    print(f"Campaign: {brief.campaign_id} - {brief.title}")
+    print(f"Mandatory phrases: {', '.join(brief.mandatory_phrases) or '(none)'}")
+    if brief.banned_phrases:
+        print(f"Banned phrases: {', '.join(brief.banned_phrases)}")
+    if brief.onscreen_phrases:
+        print(f"Required on-screen text: {', '.join(brief.onscreen_phrases)}")
+    print(f"Hashtags: {', '.join(brief.hashtags) or '(none)'} | Mentions: {', '.join(brief.mentions) or '(none)'}")
+    auth = brief.footage.authorization
+    print(f"Footage authorization: {'confirmed - ' + auth.rights_holder if auth.is_authorized() else 'NOT confirmed'}")
+    if assets.get("available"):
+        total = assets.get("total_bytes") or 0
+        print(f"Assets found: {assets['available']} file(s), {total / 1e9:.2f} GB total")
+        for item in assets.get("downloaded", [])[:10]:
+            print(f"  downloaded: {item['path']} ({item['size']} bytes{' resumed' if item.get('resumed') else ''})")
+        if len(assets.get("downloaded", [])) > 10:
+            print(f"  ... and {len(assets['downloaded']) - 10} more downloaded file(s)")
+        print(f"Already present (skipped): {len(assets.get('skipped', []))}")
+        for item in assets.get("failed", []):
+            print(f"  FAILED: {item['path']}: {item['error']}", file=sys.stderr)
+        if not args.download_assets:
+            print("Nothing downloaded yet. Re-run with --download-assets --rights-holder \"Your Name\" to collect them.")
+    else:
+        print("No downloadable assets were found at this source.")
+    print("Next: review the brief, then run:")
+    print(f'  python -m clipagent run "{result["brief_path"]}"')
+    if run_result is not None:
+        print()
+        _print_run_result(run_result)
+        return 0 if run_result["report"]["valid"] else 1
+    return 0 if not assets.get("failed") else 1
 
 
 def _cmd_new(settings: Settings, args: argparse.Namespace) -> int:
@@ -309,6 +428,32 @@ def _cmd_new(settings: Settings, args: argparse.Namespace) -> int:
     return 0
 
 
+def _print_run_result(result: dict) -> None:
+    variations = int(result.get("variations") or 1)
+    print(
+        f"Campaign {result['campaign_id']}: rendered {result['rendered_clips']} clip(s) "
+        f"from {result['requested_clips']} selected window(s)"
+        + (f" x {variations} variation(s)" if variations > 1 else "")
+        + f" -> {result['out_dir']}"
+    )
+    for clip in result["clips"]:
+        print(
+            f"  {clip['clip_id']} [{'PASS' if clip['valid'] else 'FAIL'}] "
+            f"{clip['start']:g}s-{clip['end']:g}s from {clip['source']} | {clip['resolution']}, {clip['duration']:g}s | "
+            f"caption={clip['caption_source']} subtitles={'yes' if clip['subtitles'] else 'no'}"
+            f" ({clip.get('subtitle_source', 'none')}) "
+            f"logo={'yes' if clip['logo'] else 'no'} | status={clip['status']}"
+        )
+    for note in result["selection_notes"]:
+        print(f"  Note: {note}")
+    for warning in result["warnings"]:
+        print(f"  Warning: {warning}")
+    print()
+    _print_report(result["report"])
+    print(f"Reports: {result['report_md']} | {result['report_json']}")
+    print(f"Review page: {Path(result['out_dir']) / 'review.html'}")
+
+
 def _cmd_run(settings: Settings, brief: CampaignBrief, brief_path: Path, args: argparse.Namespace) -> int:
     logger = _cli_logger(settings)
     result = run_campaign(
@@ -322,23 +467,7 @@ def _cmd_run(settings: Settings, brief: CampaignBrief, brief_path: Path, args: a
     if args.json:
         print(json.dumps(result, indent=2, ensure_ascii=False, default=str))
     else:
-        print(f"Campaign {result['campaign_id']}: rendered {result['rendered_clips']}/{result['requested_clips']} clip(s) -> {result['out_dir']}")
-        for clip in result["clips"]:
-            print(
-                f"  {clip['clip_id']} [{'PASS' if clip['valid'] else 'FAIL'}] "
-                f"{clip['start']:g}s-{clip['end']:g}s from {clip['source']} | {clip['resolution']}, {clip['duration']:g}s | "
-                f"caption={clip['caption_source']} subtitles={'yes' if clip['subtitles'] else 'no'}"
-                f" ({clip.get('subtitle_source', 'none')}) "
-                f"logo={'yes' if clip['logo'] else 'no'} | status={clip['status']}"
-            )
-        for note in result["selection_notes"]:
-            print(f"  Note: {note}")
-        for warning in result["warnings"]:
-            print(f"  Warning: {warning}")
-        print()
-        _print_report(result["report"])
-        print(f"Reports: {result['report_md']} | {result['report_json']}")
-        print(f"Review page: {Path(result['out_dir']) / 'review.html'}")
+        _print_run_result(result)
     return 0 if result["report"]["valid"] else 1
 
 
@@ -616,9 +745,18 @@ def _cmd_approve(settings: Settings, brief: CampaignBrief, brief_path: Path, arg
         print("Specify --clip <clip-id> (repeatable) or --all.", file=sys.stderr)
         return 2
     clip_ids = None if args.all else args.clip
-    result = approve_clips(settings, brief, brief_path, clip_ids, approved_by=args.by)
+    result = approve_clips(
+        settings,
+        brief,
+        brief_path,
+        clip_ids,
+        approved_by=args.by,
+        accept_quality_review=args.accept_quality_review,
+    )
     if result["approved"]:
         print("Approved: " + ", ".join(result["approved"]))
+    if result.get("acknowledged"):
+        print("Quality REVISE acknowledged for: " + ", ".join(result["acknowledged"]))
     if result["already_approved"]:
         print("Already approved: " + ", ".join(result["already_approved"]))
     if result["already_published"]:
@@ -626,6 +764,152 @@ def _cmd_approve(settings: Settings, brief: CampaignBrief, brief_path: Path, arg
     if not result["approved"]:
         print("No new clips were approved.")
     print("Approval is explicit and per clip. Nothing has been published.")
+    return 0
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _platform_targets(state: dict, clip_ids: list[str]) -> list[str]:
+    if clip_ids:
+        targets = list(dict.fromkeys(clip_ids))
+        unknown = [clip_id for clip_id in targets if clip_id not in state.get("clips", {})]
+        if unknown:
+            raise WorkflowError("Unknown clip id(s): " + ", ".join(unknown))
+    else:
+        targets = [
+            clip_id
+            for clip_id, entry in state.get("clips", {}).items()
+            if entry.get("status") in {STATUS_APPROVED, STATUS_EXPORTED}
+        ]
+        if not targets:
+            raise WorkflowError(
+                "No approved clips to package. Approve validated clips first: "
+                "python -m clipagent approve <brief> --all"
+            )
+    for clip_id in targets:
+        status = state["clips"][clip_id].get("status")
+        if status not in {STATUS_APPROVED, STATUS_EXPORTED}:
+            raise WorkflowError(
+                f"{clip_id}: status is {status!r} but must be approved or exported before platform export."
+            )
+    return targets
+
+
+def _require_platform_readiness(out_dir: Path, state: dict, clip_id: str) -> None:
+    report_path = out_dir / "validation_report.json"
+    if not report_path.is_file():
+        raise WorkflowError(f"{clip_id}: no validation report; run: python -m clipagent validate <brief>")
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    clip = next((item for item in report.get("clips", []) if item.get("clip_id") == clip_id), None)
+    if clip is None:
+        raise WorkflowError(f"{clip_id}: not present in validation_report.json")
+    failures = [check.get("id") for check in clip.get("checks", []) if check.get("status") == "fail"]
+    if failures or not clip.get("valid"):
+        raise WorkflowError(f"{clip_id}: blocked by validation ({', '.join(failures) or 'invalid'})")
+    quality = next((check for check in clip.get("checks", []) if check.get("id") == "quality.assessment"), {})
+    decision = (quality.get("details") or {}).get("decision")
+    if not quality or decision not in {"READY_FOR_HUMAN_REVIEW", "REVISE", "REJECT"}:
+        raise WorkflowError(
+            f"{clip_id}: no valid quality assessment is recorded ({decision!r}). "
+            "Run: python -m clipagent validate <brief> (technical validation alone is not enough)."
+        )
+    if decision == "REJECT":
+        raise WorkflowError(f"{clip_id}: quality assessment is REJECT; platform export is blocked")
+    if decision == "REVISE":
+        approval = state["clips"][clip_id].get("approval") or {}
+        acknowledgement = approval.get("quality_acknowledgement") or {}
+        if not acknowledgement.get("decision"):
+            raise WorkflowError(
+                f"{clip_id}: quality assessment is REVISE and was not acknowledged. "
+                f"Re-approve explicitly: python -m clipagent approve <brief> --clip {clip_id} --accept-quality-review"
+            )
+
+
+def _cmd_platform_export(
+    settings: Settings, brief: CampaignBrief, brief_path: Path, args: argparse.Namespace
+) -> int:
+    out_dir = campaign_out_dir(settings, brief.campaign_id)
+    state = load_state(out_dir, brief.campaign_id)
+    targets = _platform_targets(state, args.clip)
+    records: dict[str, dict] = {}
+    for clip_id in targets:
+        _require_platform_readiness(out_dir, state, clip_id)
+        clip_dir = out_dir / "clips" / clip_id
+        clip_path = clip_dir / "clip.mp4"
+        if not clip_path.is_file():
+            raise WorkflowError(f"{clip_id}: rendered clip is missing ({clip_path})")
+        meta = json.loads((clip_dir / "clip.json").read_text(encoding="utf-8"))
+        info = probe(settings, clip_path)
+        package_dir = out_dir / "platform-drafts" / clip_id
+        if package_dir.exists():
+            raise WorkflowError(
+                f"{package_dir} already exists; refusing to overwrite existing platform drafts"
+            )
+        result = build_platform_package(
+            clip_path,
+            package_dir,
+            media={
+                "width": info.width,
+                "height": info.height,
+                "duration": info.duration,
+                "extension": clip_path.suffix,
+                "video_codec": info.video_codec,
+                "audio_codec": info.audio_codec or "aac",
+                "has_audio": info.has_audio,
+            },
+            caption=str((meta.get("caption") or {}).get("text") or ""),
+            title=brief.title,
+            hashtags=len(brief.hashtags),
+            margin_fraction=brief.subtitle_margin_v,
+            campaign_channels=tuple(brief.footage.usage_rules.allowed_channels),
+        )
+        record = {
+            "package_dir": str(result.package_dir),
+            "manifest": str(result.manifest_path),
+            "manifest_sha256": _sha256_file(result.manifest_path),
+            "master_sha256": _sha256_file(clip_path),
+            "overall": result.overall,
+            "platforms": {key: item.decision for key, item in result.decisions.items()},
+            "approval": state["clips"][clip_id].get("approval") or {},
+            "published": False,
+        }
+        records[clip_id] = record
+        state["clips"][clip_id]["platform_export"] = record
+        print(f"{clip_id}: {result.overall} -> {record['package_dir']}")
+    summary = {
+        "campaign_id": brief.campaign_id,
+        "brief": str(brief_path),
+        "generated_at": utc_now(),
+        "clips": records,
+        "published": False,
+        "note": "Draft platform packages only. Nothing was uploaded or published.",
+    }
+    (out_dir / "platform-export.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    save_state(out_dir, state)
+    print(f"Platform drafts: {out_dir / 'platform-drafts'}")
+    print(f"Summary: {out_dir / 'platform-export.json'}")
+    print("Nothing has been uploaded or published.")
+    return 0
+
+
+def _cmd_evaluate(settings: Settings, brief: CampaignBrief, args: argparse.Namespace) -> int:
+    out_dir = campaign_out_dir(settings, brief.campaign_id)
+    if not (out_dir / "selection.json").is_file():
+        raise WorkflowError("No selection.json found. Run the pipeline first: python -m clipagent run <brief>")
+    artifact = build_evaluation(out_dir, brief, top_n=max(1, int(args.top)))
+    try:
+        json_path, md_path = write_evaluation(out_dir, artifact)
+    except FileExistsError as exc:
+        raise WorkflowError(str(exc)) from exc
+    print(f"Rating sheet: {md_path}")
+    print(f"Machine-readable: {json_path}")
+    print(f"{artifact['candidate_count']} candidate(s) shortlisted. No ratings were invented and no approval record was changed.")
     return 0
 
 
@@ -724,6 +1008,38 @@ def build_parser() -> argparse.ArgumentParser:
     p_new.add_argument("--credit", default="", help="Footage credit that must appear in captions")
     p_new.add_argument("--force", action="store_true", help="Overwrite an existing brief.yaml")
 
+    p_intake = sub.add_parser(
+        "intake",
+        help="Beginner flow: read a campaign URL/file (web, Google Docs, PDF, BloxClips) into a brief and optionally collect its official assets.",
+    )
+    p_intake.add_argument("source", help="Campaign URL or local file (.txt/.md/.yaml/.json/.html/.pdf)")
+    p_intake.add_argument("--campaign", default=None, help="Campaign folder name (default: slug of the title)")
+    p_intake.add_argument("--title", default=None, help="Campaign title (default: first heading or URL name)")
+    p_intake.add_argument("--rights-holder", default="", help="Who owns/licensed the footage (confirms authorization)")
+    p_intake.add_argument("--phrase", action="append", default=[], help="Extra mandatory phrase (repeatable)")
+    p_intake.add_argument("--banned", action="append", default=[], help="Extra banned phrase (repeatable)")
+    p_intake.add_argument("--onscreen", action="append", default=[], help="Extra required on-screen text (repeatable)")
+    p_intake.add_argument("--hashtag", action="append", default=[], help="Extra required hashtag (repeatable)")
+    p_intake.add_argument("--mention", action="append", default=[], help="Extra required mention (repeatable)")
+    p_intake.add_argument("--allowed-channel", action="append", default=[], help="Allowed channel (repeatable)")
+    p_intake.add_argument("--prohibited-use", action="append", default=[], help="Prohibited use (repeatable)")
+    p_intake.add_argument("--intended-use", default=None, help="Intended use, e.g. instagram-reels")
+    p_intake.add_argument("--clips", type=int, default=None, help="How many clips to produce")
+    p_intake.add_argument("--duration-min", type=float, default=None, help="Minimum clip duration in seconds")
+    p_intake.add_argument("--duration-max", type=float, default=None, help="Maximum clip duration in seconds")
+    p_intake.add_argument("--aspect", default=None, help="Aspect ratio: 9:16, 1:1, 4:5 or 16:9")
+    p_intake.add_argument("--download-assets", action="store_true", help="Download the official assets the source lists")
+    p_intake.add_argument("--yes", action="store_true", help="Confirm downloads above the size limit")
+    p_intake.add_argument("--max-assets-gb", type=float, default=2.0, help="Ask before downloading more than this (default 2)")
+    p_intake.add_argument("--force", action="store_true", help="Overwrite an existing brief.yaml")
+    p_intake.add_argument("--no-llm", action="store_true", help="Skip AI extraction and caption generation")
+    p_intake.add_argument(
+        "--process",
+        action="store_true",
+        help="Immediately ingest the footage and render/validate clips after intake",
+    )
+    p_intake.add_argument("--json", action="store_true")
+
     p_brief = sub.add_parser("brief", help="Inspect campaign briefs.")
     brief_sub = p_brief.add_subparsers(dest="brief_command", required=True)
     p_show = brief_sub.add_parser("show", help="Parse and display a YAML/JSON brief.")
@@ -789,10 +1105,27 @@ def build_parser() -> argparse.ArgumentParser:
     p_approve.add_argument("--clip", action="append", default=[], help="Clip id to approve (repeatable)")
     p_approve.add_argument("--all", action="store_true", help="Approve every validated clip")
     p_approve.add_argument("--by", default="cli-user", help="Name recorded in the approval record")
+    p_approve.add_argument(
+        "--accept-quality-review",
+        action="store_true",
+        help="Explicitly accept a REVISE quality decision (warnings are shown and recorded)",
+    )
 
     p_export = sub.add_parser("export", help="Build the draft export package from approved clip(s).")
     p_export.add_argument("brief")
     p_export.add_argument("--clip", action="append", default=[], help="Approved clip id to export (repeatable; default all)")
+
+    p_platform = sub.add_parser(
+        "platform-export", help="Build platform-labelled draft packages (TikTok/Reels/Shorts) from approved clips."
+    )
+    p_platform.add_argument("brief")
+    p_platform.add_argument(
+        "--clip", action="append", default=[], help="Approved clip id (repeatable; default all approved)"
+    )
+
+    p_eval = sub.add_parser("evaluate", help="Build a human rating sheet for candidate selection.")
+    p_eval.add_argument("brief")
+    p_eval.add_argument("--top", type=int, default=6, help="Maximum candidates in the shortlist")
 
     p_publish = sub.add_parser("publish", help="Publish approved clips via the Instagram API, or export if not configured.")
     p_publish.add_argument("brief")
@@ -821,6 +1154,8 @@ def main(argv: list[str] | None = None) -> int:
             return _cmd_ig_selftest(settings, args)
         if args.command == "new":
             return _cmd_new(settings, args)
+        if args.command == "intake":
+            return _cmd_intake(settings, args)
         if args.command == "brief":
             brief, _ = _load(args.brief)
             return _cmd_brief_show(brief, args)
@@ -857,10 +1192,16 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "export":
             brief, _ = _load(args.brief)
             return _cmd_export(settings, brief, args)
+        if args.command == "platform-export":
+            brief, brief_path = _load(args.brief)
+            return _cmd_platform_export(settings, brief, brief_path, args)
+        if args.command == "evaluate":
+            brief, _ = _load(args.brief)
+            return _cmd_evaluate(settings, brief, args)
         if args.command == "publish":
             brief, _ = _load(args.brief)
             return _cmd_publish(settings, brief, args)
-    except (BriefError, PipelineError, WorkflowError, PublishError, MediaError, RenderError, SelectionError) as exc:
+    except (BriefError, PipelineError, WorkflowError, PublishError, MediaError, RenderError, SelectionError, IntakeError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
     parser.print_help()

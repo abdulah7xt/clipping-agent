@@ -10,6 +10,8 @@ from pathlib import Path
 from .brief import CampaignBrief
 from .captions import Transport, generate_caption
 from .config import Settings
+from .creative import beat_sheet, caption_checks, hook_candidates, hook_variants_from_caption, rank_hooks
+from .alignment import validate_cues
 from .footage import discover_footage, ingest_manifest, save_manifest
 from .media import MediaError, probe
 from .quality import analyze_media_quality
@@ -17,11 +19,13 @@ from .render import RenderError, render_clip
 from .select import SelectionError, detect_scene_cuts, select_clips
 from .subtitles import (
     SUBTITLE_SOURCE_NONE,
+    SUBTITLE_SOURCE_STT,
     build_cues_from_text,
     cues_from_sidecar,
     sidecar_srt_path,
     subtitle_provenance,
 )
+from .transcribe import TranscriptionUnavailable, transcribe_cues
 from .usage import evaluate_usage_rules
 from .util import utc_now
 from .validate import validate_campaign, write_reports
@@ -30,6 +34,68 @@ from .workflow import campaign_out_dir, save_state, state_from_report
 
 class PipelineError(RuntimeError):
     """Raised when the pipeline cannot produce clips (with an actionable message)."""
+
+
+# Local approximations of platform display limits. They go stale: recheck them.
+CREATIVE_PLATFORM_LIMITS: dict[str, dict[str, int]] = {
+    "instagram": {"truncate": 125, "hashtag_limit": 5},
+    "tiktok": {"truncate": 100, "hashtag_limit": 5},
+    "youtube": {"truncate": 100, "hashtag_limit": 3},
+    "generic": {"truncate": 125, "hashtag_limit": 5},
+}
+
+
+def _creative_review(brief: CampaignBrief, caption, cues, subtitle_source: str) -> dict:
+    """Advisory creative metadata: ranked hooks, caption checks and beat timing.
+
+    Hooks are template candidates filled from the campaign title - no visual
+    event is inferred from footage. Beat timing runs only when the subtitle
+    source is an actual speech transcript.
+    """
+    topic = (brief.title or "").strip()
+    if not topic and brief.mandatory_phrases:
+        topic = brief.mandatory_phrases[0]
+    # Content-grounded hooks come first: they quote the approved clip text.
+    # Formula hooks are generic fallbacks and are used only after them.
+    content_hooks = [
+        {**item, "source": "caption"} for item in rank_hooks(hook_variants_from_caption(caption.text))
+    ]
+    formula_hooks = [
+        {**item, "source": "formula"} for item in rank_hooks(hook_candidates(topic, limit=3))
+    ]
+    ranked_hooks = (content_hooks + formula_hooks)[:3]
+
+    platform_checks: dict[str, dict] = {}
+    for channel in brief.footage.usage_rules.allowed_channels or ["generic"]:
+        limits = CREATIVE_PLATFORM_LIMITS.get(channel.casefold(), CREATIVE_PLATFORM_LIMITS["generic"])
+        platform_checks[channel] = caption_checks(
+            caption.text,
+            keywords=tuple(brief.mandatory_phrases),
+            truncate=limits["truncate"],
+            hashtag_limit=limits["hashtag_limit"],
+        )
+
+    spoken = subtitle_source in {"speech_transcription", "stt"}
+    beat_record = None
+    skipped_reason = None
+    if spoken and cues:
+        script = "\n".join(cue.text for cue in cues)
+        target = round(cues[-1].end, 2) or 30.0
+        beat_record = beat_sheet(script, target_seconds=target)
+    else:
+        skipped_reason = (
+            "No spoken script/transcript available "
+            f"(subtitle source: {subtitle_source}); beat timing was not applied."
+        )
+    return {
+        "topic": topic,
+        "hook_candidates": ranked_hooks,
+        "caption_checks": platform_checks,
+        "caption_checks_note": "Local approximations of platform limits; recheck them before posting.",
+        "beat_sheet": beat_record,
+        "beat_timing_skipped": skipped_reason,
+        "advisory": "Hook scores are advisory heuristics and do not predict views.",
+    }
 
 
 def _review_page(settings: Settings, brief: CampaignBrief, out_dir: Path, brief_path: str | Path) -> None:
@@ -152,6 +218,8 @@ def run_campaign(
                 "campaign_id": brief.campaign_id,
                 "created_at": utc_now(),
                 "requested_clips": requested,
+                "variations": brief.selection.variations,
+                "planned_clips": len(selections) * brief.selection.variations,
                 "resolution": f"{target_w}x{target_h}",
                 "selections": [
                     {
@@ -162,6 +230,7 @@ def run_campaign(
                         "score": w.score,
                         "reason": w.reason,
                         "quality": w.quality,
+                        "interest": w.interest,
                         "scene_cuts_in_source": cuts,
                     }
                     for i, (asset, _, w, cuts) in enumerate(selections, start=1)
@@ -200,19 +269,35 @@ def run_campaign(
         stale_zip.unlink()
 
     # 5. Render, caption, record ------------------------------------------
+    variations = max(1, int(brief.selection.variations))
+    music_path = brief.resolve_asset(brief.audio.music, campaign_dir)
+    music_error: str | None = None
+    if brief.audio.music and (music_path is None or not music_path.is_file()):
+        music_error = f"music asset not found: {brief.audio.music}"
+        music_path = None
+    jobs: list[tuple] = []
+    for window_index, (asset, info, window, cuts) in enumerate(selections, start=1):
+        for variation in range(1, variations + 1):
+            max_shift = max(0.0, info.duration - window.end)
+            shift = min((variation - 1) * 0.4, max_shift)
+            jobs.append(
+                (asset, info, window, cuts, window_index, variation, round(window.start + shift, 3))
+            )
+
     metas: list[dict] = []
     used_captions: list[str] = []
-    for index, (asset, info, window, _cuts) in enumerate(selections, start=1):
+    for index, (asset, info, window, _cuts, window_index, variation, clip_start) in enumerate(jobs, start=1):
         clip_id = f"clip-{index:02d}"
         clip_dir = out_dir / "clips" / clip_id
         clip_dir.mkdir(parents=True, exist_ok=True)
         clip_warnings: list[str] = []
+        clip_end = round(clip_start + window.duration, 3)
 
         caption = generate_caption(
             brief,
             settings,
             clip_index=index,
-            clip_total=len(selections),
+            clip_total=len(jobs),
             use_llm=use_llm,
             transport=transport,
             logger=log,
@@ -222,14 +307,31 @@ def run_campaign(
         (clip_dir / "caption.txt").write_text(caption.text + "\n", encoding="utf-8")
 
         cues = []
+        cue_report = None
         subtitle_source = SUBTITLE_SOURCE_NONE
         if brief.subtitles_enabled:
-            cues = cues_from_sidecar(asset.path, window.start, window.duration)
+            if brief.transcribe_audio:
+                try:
+                    cues, _stt_backend = transcribe_cues(
+                        settings, asset.path, clip_start, window.duration, workdir=clip_dir
+                    )
+                    subtitle_source = SUBTITLE_SOURCE_STT
+                except TranscriptionUnavailable as exc:
+                    clip_warnings.append(f"speech transcription unavailable: {exc}")
+            if not cues:
+                cues = cues_from_sidecar(asset.path, clip_start, window.duration)
+                if cues:
+                    subtitle_source = "sidecar_srt"
+                else:
+                    cues = build_cues_from_text(caption.body, window.duration)
+                    subtitle_source = "caption_text" if cues else SUBTITLE_SOURCE_NONE
             if cues:
-                subtitle_source = "sidecar_srt"
-            else:
-                cues = build_cues_from_text(caption.body, window.duration)
-                subtitle_source = "caption_text" if cues else SUBTITLE_SOURCE_NONE
+                cue_report = validate_cues(cues, window.duration)
+                if cue_report.errors or cue_report.warnings:
+                    clip_warnings.append(
+                        "subtitle validation: " + "; ".join(cue_report.errors + cue_report.warnings)
+                    )
+                cues = cue_report.cues
             if not cues:
                 clip_warnings.append("no subtitle text was available; clip rendered without subtitles")
         subtitle_record = subtitle_provenance(
@@ -237,6 +339,7 @@ def run_campaign(
             len(cues),
             sidecar=sidecar_srt_path(asset.path).name,
         )
+        creative_record = _creative_review(brief, caption, cues, subtitle_source)
 
         logo_path: Path | None = None
         logo_error: str | None = None
@@ -259,7 +362,7 @@ def run_campaign(
                 settings,
                 source=asset.path,
                 output=clip_dir / "clip.mp4",
-                start=window.start,
+                start=clip_start,
                 duration=window.duration,
                 width=target_w,
                 height=target_h,
@@ -269,10 +372,19 @@ def run_campaign(
                 audio_bitrate=brief.export.audio_bitrate,
                 cues=cues,
                 logo_path=logo_path,
+                subtitle_margin_v=brief.subtitle_margin_v,
+                reframe=brief.export.reframe,
                 logo_position=brief.logo.position,
                 logo_width_fraction=brief.logo.width_fraction,
                 logo_opacity=brief.logo.opacity,
                 has_audio=info.has_audio,
+                music_path=music_path,
+                music_volume=brief.audio.music_volume,
+                normalize_audio=(
+                    brief.audio.normalize if brief.audio.normalize is not None else info.has_audio
+                ),
+                loop_music=brief.audio.loop_music,
+                fade_out=brief.audio.fade_out,
             )
         except RenderError as exc:
             raise PipelineError(f"Rendering {clip_id} failed: {exc}") from exc
@@ -293,8 +405,8 @@ def run_campaign(
                 "campaign_relative": asset.campaign_relative,
                 "sha256": asset.sha256,
                 "authorized_by": asset.authorized_by,
-                "start": window.start,
-                "end": window.end,
+                "start": clip_start,
+                "end": clip_end,
                 "window_duration": window.duration,
                 "width": info.width,
                 "height": info.height,
@@ -305,6 +417,10 @@ def run_campaign(
                 "score": window.score,
                 "reason": window.reason,
                 "quality": window.quality,
+                "interest": window.interest,
+                "window_index": window_index,
+                "variation": variation,
+                "variations": variations,
             },
             "render": {
                 "aspect_ratio": brief.aspect_ratio,
@@ -319,11 +435,20 @@ def run_campaign(
                 "subtitle_cues": int(render_info["subtitle_cues"]),
                 "subtitle_source": subtitle_record["source"],
                 "subtitle_provenance": subtitle_record,
+                "subtitle_text": " ".join(cue.text for cue in cues),
+                "subtitle_validation": cue_report.to_dict() if cue_report else None,
                 "logo_required": brief.logo.required,
                 "logo_applied": bool(render_info["logo_applied"]),
                 "logo_asset": render_info["logo_asset"],
                 "logo_error": logo_error,
                 "logo_position": brief.logo.position,
+                "music_configured": bool(brief.audio.music),
+                "music_applied": bool(render_info["music_applied"]),
+                "music_asset": render_info["music_asset"],
+                "music_error": music_error,
+                "music_volume": brief.audio.music_volume,
+                "audio_normalized": bool(render_info["normalized"]),
+                "reframe": render_info.get("reframe"),
             },
             "media": {
                 "path": rel_media,
@@ -339,6 +464,7 @@ def run_campaign(
                 "bit_rate": rendered.bit_rate,
             },
             "caption": caption.to_dict(),
+            "creative": creative_record,
             "warnings": clip_warnings,
         }
         (clip_dir / "clip.json").write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
@@ -362,6 +488,7 @@ def run_campaign(
     state["run"] = {
         "at": utc_now(),
         "requested_clips": requested,
+        "variations": variations,
         "rendered_clips": len(metas),
         "resolution": f"{target_w}x{target_h}",
         "use_llm": use_llm,
@@ -401,6 +528,7 @@ def run_campaign(
         "campaign_id": brief.campaign_id,
         "out_dir": str(out_dir),
         "requested_clips": requested,
+        "variations": variations,
         "rendered_clips": len(metas),
         "report": report,
         "report_json": str(out_dir / "validation_report.json"),
