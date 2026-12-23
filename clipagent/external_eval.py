@@ -100,15 +100,48 @@ def save_external_evaluation(out_dir: str | Path, payload: dict) -> Path:
     return path
 
 
-def load_external_evaluations(out_dir: str | Path) -> dict[str, list[dict]]:
-    """Read stored evaluations grouped by clip id (invalid files are skipped with no claim)."""
+def _structure_errors(data: dict) -> list[str]:
+    errors: list[str] = []
+    for field in ("evaluator", "clip_id", "clip_sha256", "overall_verdict", "confidence"):
+        if not isinstance(data.get(field), str) or not data[field].strip():
+            errors.append(field)
+    if not isinstance(data.get("timestamped_findings"), list):
+        errors.append("timestamped_findings")
+    return errors
+
+
+def load_external_evaluations(
+    out_dir: str | Path, current_clips: dict[str, dict] | None = None
+) -> dict[str, list[dict]]:
+    """Read stored evaluations grouped by clip id, marking stale or invalid reports.
+
+    A report is ``current`` only when its structure is valid AND its SHA-256 matches
+    the current clip media. Historical files are always kept, never deleted.
+    """
     grouped: dict[str, list[dict]] = {}
     for path in sorted(evaluations_dir(out_dir).glob("*.json")):
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             continue
-        if isinstance(data, dict) and isinstance(data.get("clip_id"), str):
-            data["_file"] = path.name
-            grouped.setdefault(data["clip_id"], []).append(data)
+        if not isinstance(data, dict) or not isinstance(data.get("clip_id"), str):
+            continue
+        data["_file"] = path.name
+        errors = _structure_errors(data)
+        known = (current_clips or {}).get(data["clip_id"])
+        if errors:
+            data["_status"] = "invalid"
+            data["_status_reason"] = "malformed stored report: " + ", ".join(errors)
+        elif current_clips is not None and known is None:
+            data["_status"] = "unmatched"
+            data["_status_reason"] = "no current clip with this id"
+        elif current_clips is not None and str(data.get("clip_sha256", "")).lower() != str(
+            known.get("sha256", "")
+        ).lower():
+            data["_status"] = "stale"
+            data["_status_reason"] = "the clip media changed after this report was imported"
+        else:
+            data["_status"] = "current"
+            data["_status_reason"] = ""
+        grouped.setdefault(data["clip_id"], []).append(data)
     return grouped

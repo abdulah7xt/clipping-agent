@@ -52,3 +52,10 @@ Nothing on this checklist counts as live social integration; real providers are 
 - Implemented `clipagent/external_eval.py` and `import-evaluation <brief> --file <report.json>`: third-party AI reports are schema-validated (evaluator, ISO date, known clip ID, matching SHA-256, numeric in-duration timestamps, severities, confidence, KEEP/REVISE/REJECT verdict), stored uniquely under `out/<campaign>/external-evaluations/`, shown as labelled opinions on the review page, and can never touch approval, quality, publishing or campaign state.
 - Storyboard/contact-sheet wiring into the review page, the external evaluator package generator and the isolated acceptance-fresh-2 editorial evaluation folder are NOT completed yet.
 - Weighted completion (evidence-based, conservative): intake/media 9/10; selection/extraction 9/15; hook/story accuracy 4/15; editing/framing/captions/audio 11/15; technical/editorial validation 8/10; human + independent AI evaluation 4/10; platform drafts/approval 7/10; actual publishing 1/10; real analytics/learning 1/5. Total = 54/100. The 75-80% target is NOT honestly reachable without completed hooks, printed storyboards, real human ratings, approved real-campaign drafts and provider connections.
+
+## 2026-12-23 - evaluation integrity (increment 3, partial)
+
+- Stored third-party evaluations are revalidated before display: structurally malformed reports are INVALID; a report whose SHA-256 no longer matches the current clip media is marked STALE with a reason and shown only in a clearly labelled historical section. Files are never deleted, and stale reports are never presented as current feedback.
+- Regression tests cover a campaign rerun with changed clip bytes (stale), structural invalidity, and preservation of the stored report; importing/displaying reports still never changes campaign or approval state.
+- NOT completed in this increment: frame/contact-sheet storyboards in the review page, the editorial evidence timeline, the evaluation-package generator, and the isolated acceptance-fresh-2 editorial folder.
+- Weighted completion remains 54/100 - no category gained enough verified evidence to change it.

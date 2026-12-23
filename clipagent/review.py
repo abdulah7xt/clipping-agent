@@ -7,6 +7,7 @@ from disk and never needs a server or any external asset.
 
 from __future__ import annotations
 
+import hashlib
 import html
 import json
 from pathlib import Path
@@ -201,20 +202,37 @@ def _rating_export_section(sheet: dict) -> str:
 """
 
 
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def _external_reports(reports: list[dict]) -> str:
-    """Third-party AI opinions, clearly separate from pipeline diagnostics."""
+    """Third-party AI opinions; stale or invalid reports are never shown as current."""
     if not reports:
         return ""
-    blocks: list[str] = []
-    for report in reports:
+    current = [report for report in reports if report.get("_status") == "current"]
+    historical = [report for report in reports if report.get("_status") != "current"]
+
+    def block(report: dict) -> str:
         findings = "".join(
             f"<li>{_e(item.get('timestamp'))}s - {_e(item.get('finding'))} "
             f"({_e(item.get('severity') or 'info')})</li>"
             for item in report.get("timestamped_findings") or []
             if isinstance(item, dict)
         )
-        blocks.append(
+        status = report.get("_status")
+        status_line = (
+            f'<p class="fail">Status: {_e(status).upper()} - {_e(report.get("_status_reason"))}</p>'
+            if status != "current"
+            else ""
+        )
+        return (
             f'<section class="external"><h4>Third-party evaluation (opinion) - {_e(report.get("evaluator"))}</h4>'
+            f"{status_line}"
             f'<p>Verdict: <strong>{_e(report.get("overall_verdict"))}</strong> '
             f"&middot; confidence {_e(report.get('confidence'))}</p>"
             f'<p><strong>Hook:</strong> {_e(report.get("hook_assessment"))}</p>'
@@ -223,7 +241,16 @@ def _external_reports(reports: list[dict]) -> str:
             f'<p><strong>Framing:</strong> {_e(report.get("framing"))}</p>'
             f"<ul>{findings}</ul></section>"
         )
-    return "".join(blocks)
+
+    html_blocks = "".join(block(report) for report in current)
+    if historical:
+        html_blocks += (
+            '<details class="external-stale"><summary>Historical third-party evaluations '
+            "(STALE/INVALID - not current feedback)</summary>"
+            + "".join(block(report) for report in historical)
+            + "</details>"
+        )
+    return html_blocks
 
 
 def build_review_html(
@@ -254,7 +281,20 @@ def build_review_html(
 
     sheet_path = out_path / "evaluation" / "rating-sheet.json"
     sheet = _load_json(sheet_path)
-    external_by_clip = load_external_evaluations(out_path)
+    external_dir = out_path / "external-evaluations"
+    current_clips: dict[str, dict] = {}
+    if external_dir.is_dir() and any(external_dir.glob("*.json")):
+        for clip_json in (out_path / "clips").glob("*/clip.json"):
+            media_file = clip_json.parent / "clip.mp4"
+            if media_file.is_file():
+                meta = _load_json(clip_json)
+                current_clips[clip_json.parent.name] = {
+                    "sha256": _sha256_file(media_file),
+                    "duration": float((meta.get("media") or {}).get("duration") or 0.0),
+                }
+    external_by_clip = load_external_evaluations(
+        out_path, current_clips if current_clips else None
+    )
     known_clip_ids = set(clips_state) | {
         path.parent.name for path in (out_path / "clips").glob("*/clip.json")
     }

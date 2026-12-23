@@ -211,3 +211,32 @@ def test_review_page_shows_third_party_evaluations(single_rendered_campaign) -> 
     assert "Retensis" in html
     assert "opening flash" in html
     assert "1.0s" in html
+
+
+def test_stale_external_evaluation_is_kept_but_not_shown_as_current(single_rendered_campaign) -> None:
+    from clipagent.external_eval import save_external_evaluation
+
+    settings, brief, _brief_path, out_dir = _ids(single_rendered_campaign)
+    path = save_external_evaluation(
+        out_dir,
+        {
+            "evaluator": "Retensis",
+            "evaluated_at": "2026-12-23",
+            "clip_id": "clip-01",
+            "clip_sha256": "0" * 64,
+            "hook_assessment": "old hook note",
+            "story_and_pacing": "old pacing note",
+            "audio_and_music": "old audio note",
+            "framing": "old framing note",
+            "timestamped_findings": [{"timestamp": 1.0, "finding": "old finding", "severity": "minor"}],
+            "suggested_changes": ["old change"],
+            "confidence": "low",
+            "overall_verdict": "REJECT",
+        },
+    )
+    html = build_review_html(settings, brief, out_dir)
+    assert "Historical third-party evaluations" in html
+    assert "STALE" in html
+    assert "not current feedback" in html
+    assert "the clip media changed" in html
+    assert path.is_file()  # never deleted automatically
