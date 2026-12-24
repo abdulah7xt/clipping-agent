@@ -26,6 +26,43 @@ A campaign rerun **refuses** to overwrite existing `clips/`/`export/`. Use
 `run ... --new-run` to archive the previous run under
 `out/<campaign>/archive/<timestamp>-<id>/` first (nothing is deleted).
 
+## Editorial review workstation
+
+`review.html` is self-contained and offline - open it directly in a browser.
+The CLI refreshes it after review-workflow changes.
+
+```powershell
+# refresh review.html; --framing-previews renders comparative crop/blur_pad/motion drafts
+.\.venv\Scripts\python.exe -m clipagent review campaigns\my-campaign\brief.yaml --framing-previews
+# or render/reuse comparative previews separately (--force always renders a new package)
+.\.venv\Scripts\python.exe -m clipagent framing-previews campaigns\my-campaign\brief.yaml
+# prepare a local evaluator package (media copies, timelines, storyboards, prompts/templates)
+.\.venv\Scripts\python.exe -m clipagent prepare-evaluation campaigns\my-campaign\brief.yaml
+# import an external evaluator report (must match the current clip hash)
+.\.venv\Scripts\python.exe -m clipagent import-evaluation campaigns\my-campaign\brief.yaml --file report.json
+# compare two reports of the same current clip (refuses stale reports and duplicate evaluator identity)
+.\.venv\Scripts\python.exe -m clipagent compare-evaluations campaigns\my-campaign\brief.yaml --first a.json --second b.json
+# import a completed extended editorial-rating collection (editorial-rating-collection/v1)
+.\.venv\Scripts\python.exe -m clipagent record-editorial-ratings campaigns\my-campaign\brief.yaml --file ratings.json
+# import a review-session.json downloaded from review.html
+.\.venv\Scripts\python.exe -m clipagent record-review campaigns\my-campaign\brief.yaml --file review-session.json
+```
+
+- `framing-previews/`, `editorial-evaluations/`, `external-evaluations/`,
+  `editorial-ratings/` and `review-sessions/` are unique, append-only folders;
+  nothing is overwritten and existing clips are never replaced.
+- Stale ratings, sessions, evaluator reports, timelines and previews (clip
+  hash no longer matching current media) are marked STALE/INVALID and are never
+  presented as current evidence.
+- Extended editorial ratings are stored separately from the legacy
+  `evaluate` / `record-ratings` selection-rating sheet and are not
+  reinterpreted as that older sheet. Importing ratings, reviews or evaluations
+  never approves or publishes clips.
+- Lexical overlap between evaluator reports is advisory only; disagreements and
+  conflicts are shown for human inspection and are never averaged into a score.
+- Cached previews and reports are not a substitute for watching the clips;
+  approval remains a separate explicit `approve` action.
+
 ## Approve and export
 
 ```powershell

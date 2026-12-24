@@ -86,9 +86,12 @@ def load_review_sessions(out_dir: str | Path) -> list[dict]:
     for path in sorted(review_sessions_dir(out_dir).glob("*.json")):
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+        except (OSError, json.JSONDecodeError) as exc:
+            sessions.append({"_file": path.name, "_load_error": str(exc)})
             continue
         if isinstance(data, dict):
             data["_file"] = path.name
             sessions.append(data)
+        else:
+            sessions.append({"_file": path.name, "_load_error": "not a JSON object"})
     return sessions

@@ -112,14 +112,40 @@ def _human_template(clip_id: str, digest: str, duration: float) -> dict:
     }
 
 
-def _timeline(clip_id: str, meta: dict, selection: dict, digest: str) -> dict:
-    source = meta.get("source") or {}
-    start = float(source.get("start") or 0.0)
-    end = float(source.get("end") or 0.0)
-    render = meta.get("render") or {}
-    media = meta.get("media") or {}
-    cues = ((render.get("subtitle_validation") or {}).get("cues")) or []
-    cuts = [float(cut) for cut in selection.get("scene_cuts_in_source") or []]
+def _timeline_number(value: object, label: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)):
+        raise ValueError(f"{label} must be a finite number, got {value!r}")
+    return float(value)
+
+
+def timeline_for_clip(clip_id: str, meta: dict, selection: dict, digest: str) -> dict:
+    """Build the measured timeline from current clip metadata and selection cuts."""
+    if not isinstance(meta, dict):
+        raise ValueError("clip metadata must be a JSON object")
+    source = meta.get("source") if isinstance(meta.get("source"), dict) else {}
+    start = _timeline_number(source.get("start", 0.0) if source.get("start") is not None else 0.0, "source.start")
+    end = _timeline_number(source.get("end", 0.0) if source.get("end") is not None else 0.0, "source.end")
+    if end < start:
+        raise ValueError(f"source.end {end:g}s is before source.start {start:g}s")
+    render = meta.get("render") if isinstance(meta.get("render"), dict) else {}
+    media = meta.get("media") if isinstance(meta.get("media"), dict) else {}
+    subtitle_validation = render.get("subtitle_validation")
+    subtitle_validation = subtitle_validation if isinstance(subtitle_validation, dict) else {}
+    raw_cues = subtitle_validation.get("cues") or []
+    if not isinstance(raw_cues, list):
+        raise ValueError("subtitle cues must be a list")
+    cues: list[tuple[float, float]] = []
+    for index, cue in enumerate(raw_cues):
+        if not isinstance(cue, dict):
+            raise ValueError(f"subtitle cue {index} must be an object")
+        cue_start = _timeline_number(cue.get("start"), f"subtitle cue {index} start")
+        cue_end = _timeline_number(cue.get("end"), f"subtitle cue {index} end")
+        cues.append((cue_start, cue_end))
+    raw_selection = selection if isinstance(selection, dict) else {}
+    raw_cuts = raw_selection.get("scene_cuts_in_source") or []
+    if not isinstance(raw_cuts, list):
+        raise ValueError("selection scene_cuts_in_source must be a list")
+    cuts = [_timeline_number(cut, f"scene cut {index}") for index, cut in enumerate(raw_cuts)]
     entries: list[dict] = [
         {"t": 0.0, "source_t": round(start, 3), "kind": "clip_start", "source": "clip.json", "evidence": "measured"},
         {"t": round(end - start, 3), "source_t": round(end, 3), "kind": "clip_end", "source": "clip.json", "evidence": "measured"},
@@ -127,15 +153,17 @@ def _timeline(clip_id: str, meta: dict, selection: dict, digest: str) -> dict:
     for cut in cuts:
         if start <= cut <= end:
             entries.append({"t": round(cut - start, 3), "source_t": round(cut, 3), "kind": "scene_cut", "source": "selection.json", "evidence": "measured"})
-    for cue in cues:
-        entries.append({"t": cue.get("start"), "source_t": round(start + float(cue.get("start") or 0), 3), "kind": "subtitle_cue_start", "source": "clip.json", "evidence": "measured"})
-        entries.append({"t": cue.get("end"), "source_t": round(start + float(cue.get("end") or 0), 3), "kind": "subtitle_cue_end", "source": "clip.json", "evidence": "measured"})
+    for cue_start, cue_end in cues:
+        entries.append({"t": cue_start, "source_t": round(start + cue_start, 3), "kind": "subtitle_cue_start", "source": "clip.json", "evidence": "measured"})
+        entries.append({"t": cue_end, "source_t": round(start + cue_end, 3), "kind": "subtitle_cue_end", "source": "clip.json", "evidence": "measured"})
     entries.sort(key=lambda item: (float(item.get("t") or 0), str(item.get("kind"))))
-    duration = float(media.get("duration") or 0.0)
+    duration = _timeline_number(media.get("duration") or 0.0, "media.duration")
+    if duration <= 0:
+        raise ValueError("media.duration must be a positive number")
     unavailable = []
     if not render.get("music_selection"):
         unavailable.append("music selection: UNAVAILABLE (no music configured)")
-    if (render.get("subtitle_validation") or {}).get("word_level_alignment") != "ASSESSED":
+    if subtitle_validation.get("word_level_alignment") != "ASSESSED":
         unavailable.append("word-level alignment: NOT_ASSESSED (no verified transcript)")
     unavailable.append("semantic events / retention: NOT_ASSESSED (no visual-semantic model)")
     return {
@@ -160,12 +188,100 @@ def _timeline(clip_id: str, meta: dict, selection: dict, digest: str) -> dict:
     }
 
 
+def validate_timeline(
+    timeline: dict,
+    *,
+    clip_id: str,
+    clip_sha256: str,
+    duration: float,
+    source_start: float,
+    source_end: float,
+) -> list[str]:
+    """Validate timeline entries against the CURRENT clip identity and real ranges."""
+    errors: list[str] = []
+    if not isinstance(timeline, dict):
+        return ["timeline must be a JSON object"]
+    if timeline.get("clip_id") != clip_id:
+        errors.append(f"clip_id mismatch: expected {clip_id!r}")
+    digest = timeline.get("clip_sha256")
+    if not isinstance(digest, str) or digest.lower() != str(clip_sha256).lower():
+        errors.append("clip_sha256 does not match the current clip (stale timeline)")
+    if not isinstance(duration, (int, float)) or isinstance(duration, bool) or not math.isfinite(float(duration)) or duration <= 0:
+        errors.append("current clip duration is unavailable or invalid")
+        return errors
+    declared = timeline.get("duration")
+    if (
+        not isinstance(declared, (int, float))
+        or isinstance(declared, bool)
+        or not math.isfinite(float(declared))
+        or abs(float(declared) - float(duration)) > 0.15
+    ):
+        errors.append(f"timeline duration {declared!r} does not match current clip duration {duration:g}s")
+    source = timeline.get("source") if isinstance(timeline.get("source"), dict) else {}
+    for key, expected in (("start", source_start), ("end", source_end)):
+        value = source.get(key)
+        if (
+            not isinstance(value, (int, float))
+            or isinstance(value, bool)
+            or not math.isfinite(float(value))
+            or abs(float(value) - float(expected)) > 0.05
+        ):
+            errors.append(f"timeline source.{key}={value!r} does not match clip metadata ({expected:g}s)")
+    entries = timeline.get("entries")
+    if not isinstance(entries, list) or not entries:
+        errors.append("timeline entries must be a non-empty list")
+        return errors
+    kinds: set[str] = set()
+    for index, entry in enumerate(entries):
+        if not isinstance(entry, dict):
+            errors.append(f"timeline entry {index}: must be an object")
+            continue
+        for key in ("t", "source_t"):
+            value = entry.get(key)
+            if (
+                not isinstance(value, (int, float))
+                or isinstance(value, bool)
+                or not math.isfinite(float(value))
+            ):
+                errors.append(f"timeline entry {index}: {key} must be a finite number")
+        t_value, s_value = entry.get("t"), entry.get("source_t")
+        if isinstance(t_value, (int, float)) and not isinstance(t_value, bool) and math.isfinite(float(t_value)):
+            if not -1e-6 <= float(t_value) <= float(duration) + 1e-6:
+                errors.append(f"timeline entry {index}: clip timestamp {t_value} outside 0-{duration:g}s")
+        if isinstance(s_value, (int, float)) and not isinstance(s_value, bool) and math.isfinite(float(s_value)):
+            if not float(source_start) - 1e-6 <= float(s_value) <= float(source_end) + 1e-6:
+                errors.append(
+                    f"timeline entry {index}: source timestamp {s_value} outside {source_start:g}-{source_end:g}s"
+                )
+        kind = entry.get("kind")
+        if isinstance(kind, str) and kind:
+            kinds.add(kind)
+        else:
+            errors.append(f"timeline entry {index}: kind is required")
+        for key in ("source", "evidence"):
+            if not isinstance(entry.get(key), str) or not entry[key].strip():
+                errors.append(f"timeline entry {index}: {key} is required")
+        if entry.get("evidence") not in (None, "measured"):
+            errors.append(f"timeline entry {index}: evidence must be 'measured', got {entry.get('evidence')!r}")
+    if "clip_start" not in kinds or "clip_end" not in kinds:
+        errors.append("timeline must include measured clip_start and clip_end entries")
+    return errors
+
+
+def _timeline(clip_id: str, meta: dict, selection: dict, digest: str) -> dict:
+    return timeline_for_clip(clip_id, meta, selection, digest)
+
+
 def _sanitized_metadata(clip_id: str, meta: dict, digest: str) -> dict:
-    source = meta.get("source") or {}
-    render = meta.get("render") or {}
-    music = render.get("music_selection") or {}
-    reframe = render.get("reframe") or {}
-    hooks = (meta.get("creative") or {}).get("hook_candidates") or []
+    meta = meta if isinstance(meta, dict) else {}
+    source = meta.get("source") if isinstance(meta.get("source"), dict) else {}
+    render = meta.get("render") if isinstance(meta.get("render"), dict) else {}
+    music = render.get("music_selection") if isinstance(render.get("music_selection"), dict) else {}
+    reframe = render.get("reframe") if isinstance(render.get("reframe"), dict) else {}
+    creative = meta.get("creative") if isinstance(meta.get("creative"), dict) else {}
+    hooks = creative.get("hook_candidates") if isinstance(creative.get("hook_candidates"), list) else []
+    media = meta.get("media") if isinstance(meta.get("media"), dict) else {}
+    caption = meta.get("caption") if isinstance(meta.get("caption"), dict) else {}
     return {
         "clip_id": clip_id,
         "clip_sha256": digest,
@@ -176,10 +292,10 @@ def _sanitized_metadata(clip_id: str, meta: dict, digest: str) -> dict:
             "has_audio": source.get("has_audio"),
         },
         "media": {
-            key: (meta.get("media") or {}).get(key)
+            key: media.get(key)
             for key in ("width", "height", "duration", "fps", "video_codec", "audio_codec", "has_audio")
         },
-        "caption": (meta.get("caption") or {}).get("text"),
+        "caption": caption.get("text"),
         "subtitle": {
             "source": render.get("subtitle_source"),
             "validation": render.get("subtitle_validation"),
@@ -202,9 +318,10 @@ def _sanitized_metadata(clip_id: str, meta: dict, digest: str) -> dict:
             {
                 "hook": hook.get("hook"),
                 "score": hook.get("score"),
-                "provenance": hook.get("provenance") or {},
+                "provenance": hook.get("provenance") if isinstance(hook.get("provenance"), dict) else {},
             }
             for hook in hooks
+            if isinstance(hook, dict)
         ],
     }
 

@@ -74,3 +74,29 @@ def test_invalid_clip_id_is_rejected(render_campaign):
     settings, brief, out_dir = _ids(render_campaign())
     with pytest.raises(ValueError):
         build_framing_previews(settings, brief, clip_ids=["../escape"], root=out_dir / "previews")
+
+
+def test_cli_framing_previews_reuses_current_package(monkeypatch, tmp_path, render_campaign, capsys):
+    from clipagent.cli import main
+
+    monkeypatch.setenv("CLIPAGENT_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("CLIPAGENT_OUT_DIR", str(tmp_path / "out"))
+    monkeypatch.setenv("CLIPAGENT_CAMPAIGNS_DIR", str(tmp_path / "campaigns"))
+    monkeypatch.setenv("PUBLISH_ENABLED", "false")
+    monkeypatch.setenv("LLM_API_KEY", "")
+    part = render_campaign(mutate=lambda data: data["selection"].update(clip_count=1))
+    brief_path = part["brief_path"]
+    out_dir = part["out_dir"]
+    assert main(["framing-previews", str(brief_path), "--clip", "clip-01", "--force"]) == 0
+    first = [line for line in capsys.readouterr().out.splitlines() if line.startswith("Framing previews:")][0]
+    assert main(["framing-previews", str(brief_path), "--clip", "clip-01"]) == 0
+    second = [line for line in capsys.readouterr().out.splitlines() if line.startswith("Framing previews:")][0]
+    assert first == second
+    assert len(list((out_dir / "framing-previews").glob("*/manifest.json"))) == 1
+    assert main(["review", str(brief_path), "--framing-previews"]) == 0
+    output = capsys.readouterr().out
+    assert first in output
+    page = (out_dir / "review.html").read_text(encoding="utf-8")
+    assert "Comparative framing previews (drafts only)" in page
+    assert 'data-preview-mode="crop"' in page
+    assert len(list((out_dir / "framing-previews").glob("*/manifest.json"))) == 1

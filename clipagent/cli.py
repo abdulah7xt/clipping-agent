@@ -20,6 +20,11 @@ from .evaluation import (
     write_rating_submission,
 )
 from .editorial_package import compare_evaluations, prepare_evaluation_package
+from .editorial_ratings import (
+    load_editorial_ratings,
+    save_editorial_ratings,
+    validate_editorial_ratings,
+)
 from .external_eval import (
     ExternalEvaluationError,
     load_external_evaluations,
@@ -27,7 +32,7 @@ from .external_eval import (
     validate_external_evaluation,
 )
 from .footage import discover_footage, ingest_manifest, save_manifest
-from .framing_previews import build_framing_previews
+from .framing_previews import build_framing_previews, ensure_framing_previews
 from .frames import clip_storyboard
 from .instagram import PublishError, selftest
 from .intake import IntakeError, intake_campaign
@@ -583,9 +588,25 @@ def _load_report(out_dir: Path) -> dict:
     return data if isinstance(data, dict) else {}
 
 
+def _refresh_review_page(settings: Settings, brief: CampaignBrief, brief_path: Path, out_dir: Path) -> Path:
+    """Regenerate review.html so newly stored records are visible without a separate command."""
+    try:
+        return write_review_page(settings, brief, out_dir, brief_arg=str(brief_path))
+    except OSError as exc:
+        raise WorkflowError(f"Saved locally, but could not refresh review.html: {exc}") from exc
+
+
 def _cmd_review(settings: Settings, brief: CampaignBrief, brief_path: Path, args: argparse.Namespace) -> int:
     out_dir = campaign_out_dir(settings, brief.campaign_id)
     state = load_state(out_dir, brief.campaign_id)
+    if getattr(args, "framing_previews", False) or getattr(args, "force_previews", False):
+        try:
+            package = ensure_framing_previews(
+                settings, brief, force=bool(getattr(args, "force_previews", False))
+            )
+        except (OSError, ValueError, MediaError, RenderError) as exc:
+            raise WorkflowError(f"Framing previews failed: {exc}") from exc
+        print(f"Framing previews: {package}")
     page = write_review_page(settings, brief, out_dir, state=state, brief_arg=str(brief_path))
     report = _load_report(out_dir)
     clips_payload: list[dict] = []
@@ -930,17 +951,11 @@ def _cmd_evaluate(settings: Settings, brief: CampaignBrief, args: argparse.Names
     return 0
 
 
-def _cmd_import_evaluation(settings: Settings, brief: CampaignBrief, args: argparse.Namespace) -> int:
+def _cmd_import_evaluation(
+    settings: Settings, brief: CampaignBrief, brief_path: Path, args: argparse.Namespace
+) -> int:
     out_dir = campaign_out_dir(settings, brief.campaign_id)
-    known: dict[str, dict] = {}
-    for clip_json in sorted((out_dir / "clips").glob("*/clip.json")):
-        meta = json.loads(clip_json.read_text(encoding="utf-8"))
-        clip_id = str(meta.get("clip_id") or clip_json.parent.name)
-        media_path = clip_json.parent / "clip.mp4"
-        if not media_path.is_file():
-            continue
-        digest = hashlib.sha256(media_path.read_bytes()).hexdigest()
-        known[clip_id] = {"sha256": digest, "duration": float((meta.get("media") or {}).get("duration") or 0.0)}
+    known = _current_media_inventory(settings, out_dir)
     if not known:
         raise WorkflowError("No rendered clips found; run the pipeline first.")
     try:
@@ -950,41 +965,44 @@ def _cmd_import_evaluation(settings: Settings, brief: CampaignBrief, args: argpa
     errors = validate_external_evaluation(payload, known_clips=known)
     if errors:
         raise WorkflowError("Invalid external evaluation:\n- " + "\n- ".join(errors))
-    path = save_external_evaluation(out_dir, payload)
+    try:
+        path = save_external_evaluation(out_dir, payload)
+    except OSError as exc:
+        raise WorkflowError(f"Could not save evaluation report: {exc}") from exc
+    page = _refresh_review_page(settings, brief, brief_path, out_dir)
     print(f"Imported third-party evaluation: {path}")
+    print(f"Review page refreshed: {page}")
     print("This is an opinion, not ground truth. It did not change approval, quality or publishing state.")
     return 0
 
 
-def _cmd_prepare_evaluation(settings: Settings, brief: CampaignBrief, args: argparse.Namespace) -> int:
+def _cmd_prepare_evaluation(
+    settings: Settings, brief: CampaignBrief, brief_path: Path, args: argparse.Namespace
+) -> int:
     try:
         package = prepare_evaluation_package(
             settings, brief, clip_ids=args.clip or None, root=args.out_root
         )
     except (OSError, ValueError) as exc:
         raise WorkflowError(str(exc)) from exc
+    out_dir = campaign_out_dir(settings, brief.campaign_id)
+    page = _refresh_review_page(settings, brief, brief_path, out_dir)
     print(f"Evaluation package: {package}")
+    print(f"Review page refreshed: {page}")
     print("Nothing was uploaded or evaluated. Open README.md inside the package for the manual workflow.")
     return 0
 
 
-def _cmd_compare_evaluations(settings: Settings, brief: CampaignBrief, args: argparse.Namespace) -> int:
+def _cmd_compare_evaluations(
+    settings: Settings, brief: CampaignBrief, brief_path: Path, args: argparse.Namespace
+) -> int:
     try:
         first = json.loads(Path(args.first).read_text(encoding="utf-8"))
         second = json.loads(Path(args.second).read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
         raise WorkflowError(f"Could not read evaluation reports: {exc}") from exc
     out_dir = campaign_out_dir(settings, brief.campaign_id)
-    current: dict[str, dict] = {}
-    for clip_json in sorted((out_dir / "clips").glob("*/clip.json")):
-        media_path = clip_json.parent / "clip.mp4"
-        if not media_path.is_file():
-            continue
-        meta = json.loads(clip_json.read_text(encoding="utf-8"))
-        current[clip_json.parent.name] = {
-            "sha256": hashlib.sha256(media_path.read_bytes()).hexdigest(),
-            "duration": float((meta.get("media") or {}).get("duration") or 0.0),
-        }
+    current = _current_media_inventory(settings, out_dir)
     try:
         result = compare_evaluations(first, second, current_clips=current)
     except ValueError as exc:
@@ -994,8 +1012,13 @@ def _cmd_compare_evaluations(settings: Settings, brief: CampaignBrief, args: arg
     path = folder / f"{result['clip_id']}-{utc_now().replace(':', '').replace('-', '')}-comparison.json"
     if path.exists():
         raise WorkflowError(f"refusing to overwrite existing comparison: {path}")
-    path.write_text(json.dumps(result, indent=2), encoding="utf-8")
+    try:
+        path.write_text(json.dumps(result, indent=2), encoding="utf-8")
+    except OSError as exc:
+        raise WorkflowError(f"Could not save comparison: {exc}") from exc
+    page = _refresh_review_page(settings, brief, brief_path, out_dir)
     print(f"Comparison saved: {path}")
+    print(f"Review page refreshed: {page}")
     print(f"Verdicts: {result['verdicts']} | agreement: {result['verdict_agreement']} | conflict: {result['verdict_conflict']}")
     print("This is a comparison of opinions only; it does not change approval or publishing state.")
     return 0
@@ -1045,27 +1068,100 @@ def _cmd_storyboard(settings: Settings, brief: CampaignBrief, args: argparse.Nam
     return 0 if built else 1
 
 
-def _cmd_framing_previews(settings: Settings, brief: CampaignBrief, args: argparse.Namespace) -> int:
+def _cmd_framing_previews(
+    settings: Settings, brief: CampaignBrief, brief_path: Path, args: argparse.Namespace
+) -> int:
     try:
-        package = build_framing_previews(
-            settings, brief, clip_ids=args.clip or None, root=args.out_root
-        )
+        if args.force:
+            package = build_framing_previews(
+                settings, brief, clip_ids=args.clip or None, root=args.out_root
+            )
+        else:
+            package = ensure_framing_previews(
+                settings, brief, clip_ids=args.clip or None, root=args.out_root
+            )
     except (OSError, ValueError, MediaError, RenderError) as exc:
         raise WorkflowError(str(exc)) from exc
+    out_dir = campaign_out_dir(settings, brief.campaign_id)
+    page = _refresh_review_page(settings, brief, brief_path, out_dir)
     print(f"Framing previews: {package}")
+    print(f"Review page refreshed: {page}")
     print("Comparative drafts only - the reviewed clips were not replaced.")
     return 0
 
 
-def _cmd_record_review(settings: Settings, brief: CampaignBrief, args: argparse.Namespace) -> int:
+def _hash_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _current_media_inventory(settings: Settings, out_dir: Path) -> dict[str, dict]:
+    current: dict[str, dict] = {}
+    for clip_json in sorted((out_dir / "clips").glob("*/clip.json")):
+        media_path = clip_json.parent / "clip.mp4"
+        if not media_path.is_file():
+            continue
+        try:
+            meta = json.loads(clip_json.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            meta = {}
+        if not isinstance(meta, dict):
+            meta = {}
+        media_meta = meta.get("media") if isinstance(meta.get("media"), dict) else {}
+        try:
+            duration = float(media_meta.get("duration") or 0.0)
+        except (TypeError, ValueError):
+            duration = 0.0
+        if duration < 0 or duration == float("inf") or duration != duration:
+            duration = 0.0
+        try:
+            probed = probe(settings, media_path).duration
+            if probed > 0:
+                duration = float(probed)
+        except (MediaError, OSError, ValueError):
+            pass
+        current[clip_json.parent.name] = {
+            "sha256": _hash_file(media_path),
+            "duration": duration,
+        }
+    return current
+
+
+def _cmd_record_editorial_ratings(
+    settings: Settings, brief: CampaignBrief, brief_path: Path, args: argparse.Namespace
+) -> int:
+    out_dir = campaign_out_dir(settings, brief.campaign_id)
+    current = _current_media_inventory(settings, out_dir)
+    if not current:
+        raise WorkflowError("No rendered clips found; run the pipeline first.")
+    try:
+        payload = json.loads(Path(args.file).read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise WorkflowError(f"Could not read editorial rating artifact: {exc}") from exc
+    errors = validate_editorial_ratings(payload, campaign_id=brief.campaign_id, current_clips=current)
+    if errors:
+        raise WorkflowError("Invalid editorial ratings:\n- " + "\n- ".join(errors))
+    try:
+        path = save_editorial_ratings(out_dir, payload)
+    except OSError as exc:
+        raise WorkflowError(f"Could not save editorial ratings: {exc}") from exc
+    page = _refresh_review_page(settings, brief, brief_path, out_dir)
+    print(f"Editorial ratings saved: {path}")
+    print(f"Review page refreshed: {page}")
+    print("Human ratings only; approval, selection weights and publishing state were not changed.")
+    return 0
+
+
+def _cmd_record_review(settings: Settings, brief: CampaignBrief, brief_path: Path, args: argparse.Namespace) -> int:
     out_dir = campaign_out_dir(settings, brief.campaign_id)
     current: dict[str, dict] = {}
     for clip_json in sorted((out_dir / "clips").glob("*/clip.json")):
         media_path = clip_json.parent / "clip.mp4"
         if media_path.is_file():
-            current[clip_json.parent.name] = {
-                "sha256": hashlib.sha256(media_path.read_bytes()).hexdigest()
-            }
+            current[clip_json.parent.name] = {"sha256": _hash_file(media_path)}
     if not current:
         raise WorkflowError("No rendered clips found; run the pipeline first.")
     try:
@@ -1075,8 +1171,13 @@ def _cmd_record_review(settings: Settings, brief: CampaignBrief, args: argparse.
     errors = validate_review_session(payload, campaign_id=brief.campaign_id, current_clips=current)
     if errors:
         raise WorkflowError("Invalid review session:\n- " + "\n- ".join(errors))
-    path = save_review_session(out_dir, payload)
+    try:
+        path = save_review_session(out_dir, payload)
+    except OSError as exc:
+        raise WorkflowError(f"Could not save review session: {exc}") from exc
+    page = _refresh_review_page(settings, brief, brief_path, out_dir)
     print(f"Review session saved: {path}")
+    print(f"Review page refreshed: {page}")
     print("This is a review record only; approval and publishing state were not changed.")
     return 0
 
@@ -1268,6 +1369,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_review = sub.add_parser("review", help="Show clips and captions, and refresh the local review.html page.")
     p_review.add_argument("brief")
     p_review.add_argument("--json", action="store_true")
+    p_review.add_argument(
+        "--framing-previews",
+        action="store_true",
+        help="Reuse or generate non-destructive crop/blur-pad/motion previews before refreshing the page",
+    )
+    p_review.add_argument(
+        "--force-previews", action="store_true", help="Force fresh framing previews even if current ones exist"
+    )
 
     p_caption = sub.add_parser(
         "caption",
@@ -1337,12 +1446,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_review_record.add_argument("brief")
     p_review_record.add_argument("--file", required=True, help="Review session JSON downloaded from review.html")
 
+    p_editorial_ratings = sub.add_parser(
+        "record-editorial-ratings", help="Import a completed extended editorial human-rating artifact (JSON)."
+    )
+    p_editorial_ratings.add_argument("brief")
+    p_editorial_ratings.add_argument("--file", required=True, help="Completed rating-template.json artifact")
+
     p_framing = sub.add_parser(
         "framing-previews", help="Render crop/blur-pad/motion previews of current clips side by side."
     )
     p_framing.add_argument("brief")
     p_framing.add_argument("--clip", action="append", default=[], help="Clip id (repeatable; default all)")
     p_framing.add_argument("--out-root", default=None, help="Parent folder (default: <campaign>/framing-previews)")
+    p_framing.add_argument("--force", action="store_true", help="Render a new package even if a current one exists")
 
     p_external = sub.add_parser("import-evaluation", help="Import a third-party AI evaluation report (JSON).")
     p_external.add_argument("brief")
@@ -1437,23 +1553,26 @@ def main(argv: list[str] | None = None) -> int:
             brief, _ = _load(args.brief)
             return _cmd_record_ratings(settings, brief, args)
         if args.command == "record-review":
-            brief, _ = _load(args.brief)
-            return _cmd_record_review(settings, brief, args)
+            brief, brief_path = _load(args.brief)
+            return _cmd_record_review(settings, brief, brief_path, args)
+        if args.command == "record-editorial-ratings":
+            brief, brief_path = _load(args.brief)
+            return _cmd_record_editorial_ratings(settings, brief, brief_path, args)
         if args.command == "framing-previews":
-            brief, _ = _load(args.brief)
-            return _cmd_framing_previews(settings, brief, args)
+            brief, brief_path = _load(args.brief)
+            return _cmd_framing_previews(settings, brief, brief_path, args)
         if args.command == "import-evaluation":
-            brief, _ = _load(args.brief)
-            return _cmd_import_evaluation(settings, brief, args)
+            brief, brief_path = _load(args.brief)
+            return _cmd_import_evaluation(settings, brief, brief_path, args)
         if args.command == "storyboard":
             brief, _ = _load(args.brief)
             return _cmd_storyboard(settings, brief, args)
         if args.command == "prepare-evaluation":
-            brief, _ = _load(args.brief)
-            return _cmd_prepare_evaluation(settings, brief, args)
+            brief, brief_path = _load(args.brief)
+            return _cmd_prepare_evaluation(settings, brief, brief_path, args)
         if args.command == "compare-evaluations":
-            brief, _ = _load(args.brief)
-            return _cmd_compare_evaluations(settings, brief, args)
+            brief, brief_path = _load(args.brief)
+            return _cmd_compare_evaluations(settings, brief, brief_path, args)
         if args.command == "publish":
             brief, _ = _load(args.brief)
             return _cmd_publish(settings, brief, args)

@@ -888,9 +888,11 @@ def validate_clip(
         c.add("caption.footage_attribution", True, "No footage attribution/credit is required by the brief.")
 
     failures = [item for item in c.items if item.status == "fail"]
+    media_path = Path(out_dir) / media_rel
     return {
         "clip_id": clip_id,
         "valid": not failures,
+        "clip_sha256": _sha256(media_path) if media_path.is_file() else None,
         "checks": [item.to_dict() for item in c.items],
     }
 
