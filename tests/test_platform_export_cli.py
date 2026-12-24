@@ -142,3 +142,31 @@ def test_platform_export_allows_a_ready_assessment(render_campaign):
     _mutate_quality(rendered, decision="READY_FOR_HUMAN_REVIEW", warnings=[], hard_failures=[])
     code = _cmd_platform_export(rendered["settings"], rendered["brief"], rendered["brief_path"], _args())
     assert code == 0
+
+
+def test_platform_export_blocks_media_tampered_after_validation(render_campaign):
+    rendered = render_campaign()
+    _approved(rendered)
+    clip_path = rendered["out_dir"] / "clips" / "clip-01" / "clip.mp4"
+    original = clip_path.read_bytes()
+    clip_path.write_bytes(original + b"tampered-after-validation")
+    try:
+        with pytest.raises(WorkflowError, match="changed since validation|sha256 mismatch"):
+            _cmd_platform_export(rendered["settings"], rendered["brief"], rendered["brief_path"], _args())
+        assert not (rendered["out_dir"] / "platform-drafts").exists()
+    finally:
+        clip_path.write_bytes(original)
+    # Exact original bytes make the validation binding current again.
+    assert _cmd_platform_export(rendered["settings"], rendered["brief"], rendered["brief_path"], _args()) == 0
+
+
+def test_platform_export_blocks_validation_report_without_media_hash(render_campaign):
+    rendered = render_campaign()
+    _approved(rendered)
+    report_path = rendered["out_dir"] / "validation_report.json"
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    clip = next(item for item in report["clips"] if item["clip_id"] == "clip-01")
+    clip.pop("clip_sha256", None)
+    report_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
+    with pytest.raises(WorkflowError, match="not bound to current media"):
+        _cmd_platform_export(rendered["settings"], rendered["brief"], rendered["brief_path"], _args())

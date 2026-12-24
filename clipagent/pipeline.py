@@ -53,9 +53,10 @@ CREATIVE_PLATFORM_LIMITS: dict[str, dict[str, int]] = {
 def _creative_review(brief: CampaignBrief, caption, cues, subtitle_source: str) -> dict:
     """Advisory creative metadata: ranked hooks, caption checks and beat timing.
 
-    Hooks are template candidates filled from the campaign title - no visual
-    event is inferred from footage. Beat timing runs only when the subtitle
-    source is an actual speech transcript.
+    Hooks are grounded in the clip's approved caption clauses first; template
+    hooks with unsupported claims are excluded, and no visual event is inferred
+    from footage. Beat timing runs only when the subtitle source is an actual
+    speech transcript.
     """
     topic = (brief.title or "").strip()
     if not topic and brief.mandatory_phrases:
@@ -348,6 +349,7 @@ def run_campaign(
                         "reason": w.reason,
                         "quality": w.quality,
                         "interest": w.interest,
+                        "structure": w.structure,
                         "scene_cuts_in_source": cuts,
                     }
                     for i, (asset, _, w, cuts) in enumerate(selections, start=1)
@@ -549,6 +551,7 @@ def run_campaign(
                 "reason": window.reason,
                 "quality": window.quality,
                 "interest": window.interest,
+                "structure": window.structure,
                 "window_index": window_index,
                 "variation": variation,
                 "variations": variations,

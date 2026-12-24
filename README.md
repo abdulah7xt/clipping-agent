@@ -171,7 +171,7 @@ All commands are `python -m clipagent <command>`.
 | `brief show <brief> [--json]` | Parse and validate a brief; show mandatory phrases, hashtags, mentions, logo, footage authorization/usage rules, audience, resolution. |
 | `make-demo-footage <brief> [--seconds 36] [--force]` | Generate synthetic testsrc footage into the brief's footage folder and a demo logo. |
 | `ingest <brief>` | Authorize and register footage; writes `ingest_manifest.json`; rejects unauthorized/outside files or files violating usage rules. |
-| `run <brief> [--clips N] [--no-llm] [--json]` | Full pipeline: ingest → probe/usage check → quality-aware scene selection → render (crop to target ratio, subtitles, logo) → caption → write `clip.json` → validate → write reports/state/review page. Exit 0 only if validation passes. `--no-llm` forces templates. |
+| `run <brief> [--clips N] [--no-llm] [--json]` | Full pipeline: ingest → probe/usage check → shot/event-aware quality scene selection (held-shot boundaries, micro-cut suppression, dead-tail penalty) → render (crop to target ratio, subtitles, logo) → caption → write `clip.json` → validate → write reports/state/review page. Exit 0 only if validation passes. `--no-llm` forces templates. |
 | `validate <brief> [--json]` | Re-run all checks against the existing renders and update `state.json` (an approved clip that now fails is downgraded to `draft`; rejections are preserved). Exit 1 if invalid. |
 | `status <brief> [--json]` | Show per-clip workflow status, approvals, rejections, caption edits and export info. |
 | `review <brief> [--json] [--framing-previews] [--force-previews]` | Print each clip's caption, subtitle provenance, failures/warnings and next commands; refreshes the offline integrated `review.html` (media/timeline/framing previews/evaluator workflow/saved sessions and ratings). `--framing-previews` renders or reuses comparative crop/blur_pad/motion drafts. |
@@ -186,7 +186,7 @@ All commands are `python -m clipagent <command>`.
 | `restore <brief> (--clip ID ... \| --all)` | Undo rejection; the clip returns to `validated`/`draft` and must be re-approved. |
 | `approve <brief> (--clip ID ... \| --all) [--by NAME]` | Explicitly approve validated clips. Refuses invalid or rejected clips and prints the failing checks with fixes. |
 | `export <brief> [--clip ID ...]` | Build `out/<campaign>/export/` and `out/<campaign>/<campaign>-export.zip` from approved clips. |
-| `platform-export <brief> [--clip ID ...]` | Build platform-labelled draft packages (TikTok, Instagram Reels, YouTube Shorts internal preview) under `out/<campaign>/platform-drafts/` from approved clips. Enforces the validation/quality gate, writes SHA-256 manifests and never uploads or publishes. |
+| `platform-export <brief> [--clip ID ...]` | Build platform-labelled draft packages (TikTok, Instagram Reels, YouTube Shorts internal preview) under `out/<campaign>/platform-drafts/` from approved clips. Enforces the validation/quality gate, verifies the validation report's `clip_sha256` matches current `clip.mp4` (refuses stale/tampered/missing media), writes SHA-256 manifests and never uploads or publishes. |
 | `evaluate <brief> [--top N]` | Build a balanced human rating sheet (`out/<campaign>/evaluation/rating-sheet.{json,md}`) from existing selection and quality artifacts. Ratings stay blank; nothing is approved or published. |
 | `record-ratings <brief> --file <sheet.json>` | Import and validate a completed rating sheet (schema, campaign and clip IDs, integer 1-5 ratings, comments) and write a new dated submission report under `out/<campaign>/evaluation/submissions/`. Never overwrites prior submissions and never changes selection weights or approvals. |
 | `publish <brief> [--clip ID ...] [--dry-run]` | Publish approved clips via the Instagram Graph API when fully configured; otherwise (or with `--dry-run`) export instead. |
@@ -373,10 +373,14 @@ draft -> validated -> approved -> exported -> published
 integrity, audio peak/loudness/silence, subtitle safe area/coverage/timing/
 density, branding and campaign compliance, unresolved placeholders, hook
 quality, hook/content alignment, campaign relevance, pacing and text quality.
-Unknown metrics are `NOT_ASSESSED`, never silently passed. Visual-semantic
-quality and speech alignment stay `NOT_ASSESSED` here because no approved local
-vision model or real transcript exists; no frame or text is sent to a remote
-model.
+Hooks are grounded in exact caption clauses; template hooks with unsupported
+claims are excluded from ranked candidates, and a top hook whose provenance is
+`unsupported_claim` is a hard failure for hook and hook/content alignment.
+Pacing uses structured selection evidence (scene changes, cuts/s, dead tail)
+when present, with legacy reason parsing as fallback. Unknown metrics are
+`NOT_ASSESSED`, never silently passed. Visual-semantic quality and speech
+alignment stay `NOT_ASSESSED` here because no approved local vision model or
+real transcript exists; no frame or text is sent to a remote model.
 
 Decisions:
 
@@ -481,7 +485,7 @@ Reports are written to `out/<campaign_id>/validation_report.json` and
 ```
 out/<campaign_id>/
   ingest_manifest.json       authorized footage + hashes + usage-rule checks
-  selection.json             chosen source windows, scores, reasons, source quality
+  selection.json             chosen source windows, scores, reasons, structure (held/micro cuts, boundaries, dead tail), source quality
   review.html                beginner review page: clips, captions, status, checks, commands
   clips/clip-01/
     clip.mp4                 final rendered clip
@@ -635,7 +639,10 @@ temporary output directories; they never call real APIs.
   review of caption wording before approval is recommended.
 - **Quality heuristics are conservative thresholds:** black/freeze/blur/volume
   detection catches obvious problems; it does not judge composition, faces or
-  content suitability.
+  content suitability. Selection uses held-shot boundaries, micro-cut
+  suppression and dead-tail motion statistics, and hooks use caption-grounded
+  clauses plus lexical claim checks; neither understands visual events or
+  predicts retention, and no human labels exist.
 - **Fixed resolution:** the brief's resolution (or `export.width/height`) is
   authoritative; clips are rendered at that exact size and validation enforces
   it. There is no CLI preview-resolution override.

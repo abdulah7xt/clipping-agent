@@ -25,6 +25,7 @@ NUMBER_RE = re.compile(
     re.IGNORECASE,
 )
 PROPER_RE = re.compile(r"(?<!^)\b(?:[A-Z][a-z]{2,}|[A-Z][a-z]+[A-Z][A-Za-z]*)\b")
+PROPER_TOKEN_RE = re.compile(r"^(?:[A-Z][a-z]{2,}|[A-Z][a-z]+[A-Z][A-Za-z]*)$")
 HASHTAG_RE = re.compile(r"(?:^|\s)(#[A-Za-z0-9_]+)")
 MENTION_RE = re.compile(r"(?:^|\s)(@[A-Za-z0-9_.]+)")
 EMOJI_RE = re.compile(r"[\U0001F300-\U0001FAFF☀-➿]")
@@ -218,7 +219,7 @@ def _check_frontload(text: str) -> tuple[float, str]:
             or token in SPOKEN_NUMBERS
             or token in MONEY_WORDS
             or NUMBER_RE.match(tokens[index])
-            or (index and PROPER_RE.match(tokens[index]))
+            or (index and PROPER_TOKEN_RE.match(tokens[index]))
         ):
             payload = index
             break
@@ -308,23 +309,44 @@ def hook_candidates(topic: str, *, limit: int = 3) -> list[str]:
 def hook_variants_from_caption(caption: str, *, limit: int = 4) -> list[str]:
     """Truthful hook candidates taken from the caption's own clauses.
 
-    Nothing is invented: each variant is a clause that already exists in the
-    approved caption text, trimmed to a hook-sized length.
+    Nothing is invented: each variant is an exact substring of the approved
+    caption text, trimmed to a hook-sized length. Sentences are split on
+    terminal punctuation/newlines, then on comma/semicolon clause boundaries;
+    both single clauses and adjacent merged clauses are offered.
     """
-    parts = [
-        part.strip(" .!?-")
-        for part in re.split(r"(?<=[.!?])\s+|\.\.\.\s*|\n+", caption or "")
-        if part.strip(" .!?-")
-    ]
+    text = caption or ""
     variants: list[str] = []
-    for part in parts:
-        words = part.split()
-        if not 3 <= len(words) <= 14:
-            continue
-        variants.append(part)
+
+    def add(candidate: str) -> None:
+        cleaned = candidate.strip(" .,;!?-—–")
+        if not cleaned or cleaned in variants:
+            return
+        if 3 <= len(cleaned.split()) <= 14:
+            variants.append(cleaned)
+
+    sentences = [
+        part.strip()
+        for part in re.split(r"(?<=[.!?])\s+|\.\.\.\s*|\n+", text)
+        if part.strip()
+    ]
+    for sentence in sentences:
+        bounds = [0]
+        for match in re.finditer(r"[,;]", sentence):
+            bounds.append(match.end())
+        bounds.append(len(sentence))
+        for index in range(len(bounds) - 1):
+            add(sentence[bounds[index] : bounds[index + 1]])
+            if len(variants) >= limit:
+                return variants[:limit]
+        for first in range(len(bounds) - 1):
+            for last in range(first + 2, len(bounds)):
+                add(sentence[bounds[first] : bounds[last]])
+                if len(variants) >= limit:
+                    return variants[:limit]
+        add(sentence)
         if len(variants) >= limit:
-            break
-    return variants
+            return variants[:limit]
+    return variants[:limit]
 
 
 # ---------------------------------------------------------------------------
@@ -537,8 +559,14 @@ def detect_ai_tells(text: str) -> dict:
 
 UNSUPPORTED_CLAIM_WORDS = (
     "surprising", "funny", "impressive", "rare", "mistake", "lost", "nobody",
-    "secret", "never", "shocking", "insane", "impossible", "failed",
+    "secret", "never", "shocking", "insane", "impossible", "failed", "wrong",
+    "everything", "everyone", "steal", "best", "worst", "guaranteed", "hack",
+    "trick", "truth", "always",
 )
+
+
+def _contains_word(text: str, word: str) -> bool:
+    return re.search(rf"\b{re.escape(word)}\b", text) is not None
 
 
 def hook_provenance(hook: str, *, caption: str, topic: str) -> dict:
@@ -549,7 +577,9 @@ def hook_provenance(hook: str, *, caption: str, topic: str) -> dict:
     lowered = hook.lower()
     caption_lower = caption.lower()
     unsupported = [
-        word for word in UNSUPPORTED_CLAIM_WORDS if word in lowered and word not in caption_lower
+        word
+        for word in UNSUPPORTED_CLAIM_WORDS
+        if _contains_word(lowered, word) and not _contains_word(caption_lower, word)
     ]
     hook_numbers = set(re.findall(r"\d[\d,.]*", hook))
     caption_numbers = set(re.findall(r"\d[\d,.]*", caption))
@@ -582,26 +612,26 @@ def hook_provenance(hook: str, *, caption: str, topic: str) -> dict:
 
 
 def rank_hook_proposals(topic: str, caption: str, *, limit: int = 3) -> list[dict]:
-    """Rank hooks by supported evidence first, then source, then heuristic score."""
-    hooks = [*hook_variants_from_caption(caption), *hook_candidates(topic, limit=3)]
+    """Rank grounded hooks; unsupported claims are excluded, never padded in.
+
+    Caption clauses come first, then templates only if their claims are backed
+    by the caption. A neutral topic line is the fallback when nothing is backed.
+    """
+    caption_limit = max(4, limit * 4)
+    hooks = [*hook_variants_from_caption(caption, limit=caption_limit), *hook_candidates(topic, limit=3)]
     source_rank = {"caption": 0, "template": 1}
     proposals: list[dict] = []
     for hook in hooks:
         scored = score_hook(hook)
         provenance = hook_provenance(hook, caption=caption, topic=topic)
         proposals.append({**scored, "source": provenance["source"], "provenance": provenance})
-    proposals.sort(
-        key=lambda item: (
-            item["provenance"]["verification"] == "unsupported_claim",
-            source_rank.get(item["source"], 2),
-            -item["score"],
-        )
-    )
-    if not proposals or all(item["provenance"]["verification"] == "unsupported_claim" for item in proposals):
+    supported = [
+        item for item in proposals if item["provenance"]["verification"] != "unsupported_claim"
+    ]
+    if not supported:
         neutral = topic.strip() or "Clip preview"
         scored = score_hook(neutral)
-        proposals.insert(
-            0,
+        supported = [
             {
                 **scored,
                 "source": "neutral_fallback",
@@ -613,6 +643,13 @@ def rank_hook_proposals(topic: str, caption: str, *, limit: int = 3) -> list[dic
                     "unsupported_claims": [],
                     "reason": "No supported hook was available; using a neutral topic line.",
                 },
-            },
+            }
+        ]
+    supported.sort(
+        key=lambda item: (
+            source_rank.get(item["source"], 2),
+            -item["score"],
+            len(item["hook"]),
         )
-    return proposals[:limit]
+    )
+    return supported[:limit]

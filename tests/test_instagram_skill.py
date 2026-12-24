@@ -178,9 +178,10 @@ def test_hook_provenance_marks_title_only_claims():
         topic="ForgeGUI MCP Showcase",
     )
     assert prov["source"] == "template"
-    assert prov["verification"] == "topic_only"
     assert prov["evidence"] == "ForgeGUI MCP Showcase"
-    assert "does not establish" in prov["reason"]
+    assert prov["verification"] == "unsupported_claim"
+    assert "wrong" in prov["unsupported_claims"]
+    assert "does not support" in prov["reason"]
 
 
 def test_hook_provenance_caption_is_not_visual_proof():

@@ -847,6 +847,22 @@ def _require_platform_readiness(out_dir: Path, state: dict, clip_id: str) -> Non
     clip = next((item for item in report.get("clips", []) if item.get("clip_id") == clip_id), None)
     if clip is None:
         raise WorkflowError(f"{clip_id}: not present in validation_report.json")
+    media_path = out_dir / "clips" / clip_id / "clip.mp4"
+    if not media_path.is_file():
+        raise WorkflowError(f"{clip_id}: rendered clip is missing ({media_path})")
+    report_hash = clip.get("clip_sha256")
+    if not isinstance(report_hash, str) or not report_hash.strip():
+        raise WorkflowError(
+            f"{clip_id}: validation report is not bound to current media (missing clip_sha256); "
+            "re-run: python -m clipagent validate <brief>"
+        )
+    current_hash = _sha256_file(media_path)
+    if current_hash.lower() != report_hash.strip().lower():
+        raise WorkflowError(
+            f"{clip_id}: rendered clip changed since validation (media sha256 mismatch: "
+            f"report {report_hash.strip()[:12]}... vs current {current_hash[:12]}...). "
+            "Refusing platform export; re-run validate and review/re-approve."
+        )
     failures = [check.get("id") for check in clip.get("checks", []) if check.get("status") == "fail"]
     if failures or not clip.get("valid"):
         raise WorkflowError(f"{clip_id}: blocked by validation ({', '.join(failures) or 'invalid'})")

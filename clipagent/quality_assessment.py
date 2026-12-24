@@ -290,6 +290,22 @@ def _hook_component(meta: dict) -> Component:
     if not hooks:
         return Component("hook", NOT_ASSESSED, "no hook candidates recorded")
     best = hooks[0]
+    provenance = best.get("provenance") if isinstance(best.get("provenance"), dict) else {}
+    if provenance.get("verification") == "unsupported_claim":
+        return Component(
+            "hook",
+            FAIL,
+            f'top hook makes claims unsupported by local evidence: "{best.get("hook")}"',
+            score=float(best.get("score") or 0),
+            evidence={
+                "hook": best.get("hook"),
+                "score": best.get("score"),
+                "verification": "unsupported_claim",
+                "unsupported_claims": provenance.get("unsupported_claims") or [],
+            },
+            confidence="high",
+            limitations="local provenance check only; it does not assess visual events",
+        )
     # A weak hook is a subjective quality warning, not a hard media/compliance
     # failure: the master plan says weak subjective dimensions trigger REVISE.
     status = {"STRONG": PASS, "OK": WARN, "WEAK": WARN}.get(best.get("verdict"), WARN)
@@ -313,7 +329,22 @@ def _alignment_component(meta: dict) -> Component:
     hook_numbers = set(NUMBER_RE.findall(hook))
     source_numbers = set(NUMBER_RE.findall(source))
     invented_numbers = sorted(hook_numbers - source_numbers)
-    evidence = {"overlap_ratio": round(overlap, 3), "hook_numbers": sorted(hook_numbers), "caption_numbers": sorted(source_numbers), "invented_numbers": invented_numbers}
+    provenance = hooks[0].get("provenance") if isinstance(hooks[0].get("provenance"), dict) else {}
+    evidence = {
+        "overlap_ratio": round(overlap, 3),
+        "hook_numbers": sorted(hook_numbers),
+        "caption_numbers": sorted(source_numbers),
+        "invented_numbers": invented_numbers,
+        "provenance_verification": provenance.get("verification"),
+    }
+    if provenance.get("verification") == "unsupported_claim":
+        return Component(
+            "hook_content_alignment",
+            FAIL,
+            "top hook is flagged as an unsupported claim by its provenance",
+            evidence={**evidence, "unsupported_claims": provenance.get("unsupported_claims") or []},
+            confidence="high",
+        )
     if invented_numbers:
         return Component("hook_content_alignment", FAIL, "hook contains a number absent from the caption", evidence=evidence, confidence="high")
     status = _status_for_score(overlap * 100, fail_below=20, warn_below=50)
@@ -334,18 +365,38 @@ def _campaign_relevance_component(brief: CampaignBrief, meta: dict) -> Component
 def _pacing_component(meta: dict, duration: float, cues: int) -> Component:
     if duration <= 0:
         return Component("pacing", NOT_ASSESSED, "unknown duration")
-    reason = str(((meta.get("selection") or {}).get("reason")) or "")
-    match = re.search(r"(\d+) scene change", reason)
-    scenes = int(match.group(1)) if match else None
-    cuts_per_second = scenes / duration if scenes is not None else None
+    selection = meta.get("selection") or {}
+    structure = selection.get("structure") if isinstance(selection.get("structure"), dict) else {}
+    scenes = None
+    cuts_per_second = None
+    raw_scenes = structure.get("scene_changes")
+    if isinstance(raw_scenes, int) and not isinstance(raw_scenes, bool) and raw_scenes >= 0:
+        scenes = raw_scenes
+        raw_rate = structure.get("cuts_per_second")
+        if isinstance(raw_rate, (int, float)) and not isinstance(raw_rate, bool) and raw_rate >= 0:
+            cuts_per_second = round(float(raw_rate), 3)
+        else:
+            cuts_per_second = scenes / duration
+    if scenes is None:
+        reason = str(selection.get("reason") or "")
+        match = re.search(r"(\d+) scene change", reason)
+        scenes = int(match.group(1)) if match else None
+        cuts_per_second = scenes / duration if scenes is not None else None
     cues_per_minute = cues / (duration / 60.0) if cues else 0.0
-    evidence = {"scene_changes": scenes, "cuts_per_second": round(cuts_per_second, 3) if cuts_per_second is not None else None, "cues_per_minute": round(cues_per_minute, 2)}
+    evidence = {
+        "scene_changes": scenes,
+        "cuts_per_second": round(cuts_per_second, 3) if cuts_per_second is not None else None,
+        "cues_per_minute": round(cues_per_minute, 2),
+        "dead_tail": structure.get("dead_tail") if isinstance(structure.get("dead_tail"), bool) else None,
+    }
     if cuts_per_second is None:
         return Component("pacing", NOT_ASSESSED, "scene-change count not recorded", evidence=evidence)
     if cuts_per_second > 6:
         return Component("pacing", WARN, f"very fast cutting ({cuts_per_second:.1f}/s)", evidence=evidence)
     if cuts_per_second < 0.1:
         return Component("pacing", WARN, "almost static window", evidence=evidence)
+    if structure.get("dead_tail") is True:
+        return Component("pacing", WARN, "selected window ends on a low-activity tail", evidence=evidence)
     return Component("pacing", PASS, f"{cuts_per_second:.1f} cuts/s", score=100.0, evidence=evidence, limitations="cut rate is a pacing proxy, not retention data")
 
 

@@ -26,6 +26,11 @@ A campaign rerun **refuses** to overwrite existing `clips/`/`export/`. Use
 `run ... --new-run` to archive the previous run under
 `out/<campaign>/archive/<timestamp>-<id>/` first (nothing is deleted).
 
+Selection prefers windows that start/end on held-shot boundaries, penalizes
+micro-cut bursts and low-activity tails, and records structured boundary
+metadata in `selection.json`/`clip.json`. Hooks quote exact caption clauses;
+unsupported template claims are excluded and rejected by the quality gate.
+
 ## Editorial review workstation
 
 `review.html` is self-contained and offline - open it directly in a browser.
@@ -75,15 +80,20 @@ The CLI refreshes it after review-workflow changes.
 ```
 
 `export` and `platform-export` refuse an existing destination. `export
---overwrite-export` is the explicit override.
+--overwrite-export` is the explicit override. `platform-export` also requires
+the validation report's `clip_sha256` to match the current `clip.mp4`; missing
+media, missing hash binding, stale report hashes and tampered media are refused
+before any draft is written. Re-run `validate` and re-approve after media
+changes.
 
 ## Quality states
 
 - `READY_FOR_HUMAN_REVIEW` - clean heuristics, human approval still required.
 - `REVISE` - warnings (hook, audio, ...). Not release-ready; approval needs
-  `--accept-quality-review`.
+  `--accept-quality-review`. A grounded `OK` hook remains advisory `WARN`.
 - `REJECT` - hard failure; blocked. `REJECT` and hard validation failures can
-  never be approved.
+  never be approved. A top hook flagged as an `unsupported_claim` fails hook
+  and hook/content alignment and yields `REJECT`.
 
 ## Recovery
 
